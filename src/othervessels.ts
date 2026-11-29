@@ -13,20 +13,32 @@
 
 import { AisEncode } from 'ggencoder'
 
-// The AIS reports of the other vessels and aids to navigation in the
-// Signal K data model, encoded from that model the same way as the own
-// vessel's reports.
+// The AIS reports of the other vessels and aids to navigation the own
+// receiver hears, encoded from the Signal K data model the same way as the
+// own vessel's reports.
 
 export type TargetKind = 'A' | 'B' | 'ATON'
+
+// One position report as the server received it.
+export interface Report {
+  context: string
+  latitude: number
+  longitude: number
+  // The $source and timestamp of the message, which tell its other values
+  // in the data model apart from those of earlier messages.
+  source: string
+  timestamp: string
+}
 
 export interface Target {
   mmsi: string
   kind: TargetKind
   latitude: number
   longitude: number
-  timestamp: number | undefined
-  source: string | undefined
+  report: Report
   node: SkNode
+  // Connection ids whose AIS data is never read.
+  excluded: ReadonlySet<string>
 }
 
 export type SkNode = { [key: string]: unknown }
@@ -85,6 +97,14 @@ const MMSI_PATTERN = /^\d{9}$/
 const AIS_POSITION_PGNS: ReadonlySet<number> = new Set([
   129038, 129039, 129040, 129041
 ])
+// All the PGNs of AIS messages from other stations: the position reports
+// and the class A and class B static reports.
+const AIS_PGNS: ReadonlySet<number> = new Set([
+  ...AIS_POSITION_PGNS,
+  129794,
+  129809,
+  129810
+])
 // The NMEA 0183 sentence of an AIS message heard from another station; VDO
 // is the own vessel's.
 const AIS_RECEIVED_SENTENCE = 'VDM'
@@ -113,11 +133,6 @@ export function leaf(node: unknown, path: string): unknown {
   return current === null ? undefined : current
 }
 
-function num(node: unknown, path: string): number | undefined {
-  const value = leaf(node, path)
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
 function str(node: unknown, path: string): string | undefined {
   const value = leaf(node, path)
   return typeof value === 'string' && value.length > 0 ? value : undefined
@@ -139,107 +154,105 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-// Whether a data model value came in as an AIS message: one the own
-// receiver heard. Signal K records the PGN or sentence each value came
-// from; a value that a plugin set has neither, so the AIS targets that a
-// plugin brings from the internet (signalk-p2p, an AIS sharing service)
-// are never passed on as received.
-function receivedOverAis(entry: SkNode): boolean {
+// Whether a delta or a data model value came in as one of the given AIS
+// messages. Signal K records the PGN or sentence each value came from; a
+// value that a plugin set has neither, so the AIS targets a plugin brings
+// from the internet (signalk-p2p, an AIS sharing service) are never
+// passed on as received.
+function isAisMessage(
+  message: { pgn?: unknown; sentence?: unknown },
+  pgns: ReadonlySet<number>
+): boolean {
   return (
-    (typeof entry.pgn === 'number' && AIS_POSITION_PGNS.has(entry.pgn)) ||
-    entry.sentence === AIS_RECEIVED_SENTENCE
+    (typeof message.pgn === 'number' && pgns.has(message.pgn)) ||
+    message.sentence === AIS_RECEIVED_SENTENCE
   )
 }
 
-interface ReceivedPosition {
+function isExcluded(
+  source: string | undefined,
+  excluded: ReadonlySet<string>
+): boolean {
+  for (const id of excluded) {
+    if (fromConnection(source, id)) return true
+  }
+  return false
+}
+
+function validPosition(
   value: unknown
-  source: string | undefined
-  timestamp: number | undefined
+): { latitude: number; longitude: number } | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const { latitude, longitude } = value as SkNode
+  if (
+    typeof latitude !== 'number' ||
+    typeof longitude !== 'number' ||
+    !Number.isFinite(latitude) ||
+    !Number.isFinite(longitude) ||
+    Math.abs(latitude) > 90 ||
+    Math.abs(longitude) > 180 ||
+    (Math.abs(latitude) < NULL_ISLAND_EPSILON_DEG &&
+      Math.abs(longitude) < NULL_ISLAND_EPSILON_DEG)
+  ) {
+    return undefined
+  }
+  return { latitude, longitude }
 }
 
-// The newest position the own receiver heard, from a source not excluded.
-// Once a second source sets the position, `values` holds each source's
-// own value and message, and only those are read: the leaf then holds
-// the latest value of any source, but keeps the PGN or sentence of an
-// earlier one when the latest came without either, so a plugin's position
-// would pass as received.
-function receivedPosition(
-  position: unknown,
-  excluded: (source: string) => boolean
-): ReceivedPosition | undefined {
-  if (position === null || typeof position !== 'object') return undefined
-  const latest = position as SkNode
-  const values = latest.values
-  const candidates: Array<[string | undefined, SkNode]> = []
-  if (values !== null && typeof values === 'object') {
-    for (const [source, entry] of Object.entries(values)) {
-      if (entry !== null && typeof entry === 'object') {
-        candidates.push([source, entry as SkNode])
-      }
-    }
-  } else {
-    candidates.push([
-      typeof latest.$source === 'string' ? latest.$source : undefined,
-      latest
-    ])
+// The position report a delta update carries, when it came in as an AIS
+// message over a connection not excluded.
+export function positionReportOf(
+  context: string,
+  update: { source?: unknown; $source?: unknown; timestamp?: unknown },
+  value: unknown,
+  excluded: ReadonlySet<string>
+): Report | undefined {
+  const source = update.source as
+    { label?: unknown; pgn?: unknown; sentence?: unknown } | undefined
+  if (source === undefined || source === null) return undefined
+  if (!isAisMessage(source, AIS_POSITION_PGNS)) return undefined
+  if (typeof update.$source !== 'string') return undefined
+  if (typeof update.timestamp !== 'string') return undefined
+  if (
+    (typeof source.label === 'string' && excluded.has(source.label)) ||
+    isExcluded(update.$source, excluded)
+  ) {
+    return undefined
   }
-  let newest: ReceivedPosition | undefined
-  for (const [source, entry] of candidates) {
-    if (!receivedOverAis(entry)) continue
-    if (source !== undefined && excluded(source)) continue
-    const parsed =
-      typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN
-    const timestamp = Number.isNaN(parsed) ? undefined : parsed
-    if (
-      newest === undefined ||
-      (timestamp ?? -Infinity) > (newest.timestamp ?? -Infinity)
-    ) {
-      newest = { value: entry.value, source, timestamp }
-    }
+  const position = validPosition(value)
+  if (position === undefined) return undefined
+  return {
+    context,
+    ...position,
+    source: update.$source,
+    timestamp: update.timestamp
   }
-  return newest
 }
 
-// A target is read with the position its newest permitted report gave;
-// `excluded` names the $source values never to take it from.
+// The target a position report belongs to, read from its node in the data
+// model; undefined when it is not one to report.
 export function readTarget(
   node: unknown,
   kind: TargetKind | undefined,
-  excluded: (source: string) => boolean = () => false
+  report: Report,
+  excluded: ReadonlySet<string> = new Set()
 ): Target | undefined {
   if (node === null || typeof node !== 'object') return undefined
   const mmsi = leaf(node, 'mmsi')
   if (typeof mmsi !== 'string' || !MMSI_PATTERN.test(mmsi)) return undefined
-  const resolvedKind = targetKind(node, kind)
-  if (resolvedKind === undefined) return undefined
-  const navigation = (node as SkNode).navigation as SkNode | undefined
-  const received = receivedPosition(navigation?.position, excluded)
-  if (received === undefined) return undefined
-  const value = received.value as
-    { latitude?: unknown; longitude?: unknown } | null | undefined
-  if (
-    value === null ||
-    value === undefined ||
-    typeof value.latitude !== 'number' ||
-    typeof value.longitude !== 'number' ||
-    !Number.isFinite(value.latitude) ||
-    !Number.isFinite(value.longitude) ||
-    Math.abs(value.latitude) > 90 ||
-    Math.abs(value.longitude) > 180 ||
-    (Math.abs(value.latitude) < NULL_ISLAND_EPSILON_DEG &&
-      Math.abs(value.longitude) < NULL_ISLAND_EPSILON_DEG)
-  ) {
-    return undefined
-  }
-  return {
+  const target: Target = {
     mmsi,
-    kind: resolvedKind,
-    latitude: value.latitude,
-    longitude: value.longitude,
-    timestamp: received.timestamp,
-    source: received.source,
-    node: node as SkNode
+    kind: 'A',
+    latitude: report.latitude,
+    longitude: report.longitude,
+    report,
+    node: node as SkNode,
+    excluded
   }
+  const resolvedKind = targetKind(target, kind)
+  if (resolvedKind === undefined) return undefined
+  target.kind = resolvedKind
+  return target
 }
 
 // Class A and B come from the transponder class the AIS decoder recorded.
@@ -248,56 +261,124 @@ export function readTarget(
 // files base stations (NMEA 0183 message type 4, class BASE), which are
 // not aids to navigation, so an aid needs the class ATON.
 function targetKind(
-  node: unknown,
+  target: Target,
   kind: TargetKind | undefined
 ): TargetKind | undefined {
-  const aisClass = str(node, 'sensors.ais.class')
+  const aisClass = receivedStr(target, 'sensors.ais.class')
   if (kind === 'ATON') return aisClass === 'ATON' ? 'ATON' : undefined
   if (aisClass === 'A' || aisClass === 'B') return aisClass
   return undefined
 }
 
-// The value a path holds from one source: that source's own entry when
-// several set the path, else the leaf when that source set it last. A
-// value only another source gave (signalk-p2p also sets speed and course
-// of vessels the receiver hears) reads as not available.
-function fromSource(
+// The entries a data model path holds, each with its $source: the
+// per-source `values` once more than one source sets the path, else the
+// leaf. A path that continues into the leaf's value (design.length.overall)
+// is followed into each entry's value.
+function entriesAt(
   node: unknown,
-  path: string,
-  source: string | undefined
-): unknown {
+  path: string
+): Array<{ source: string | undefined; entry: SkNode; value: unknown }> {
   let current: unknown = node
-  for (const key of path.split('.')) {
-    if (current === null || typeof current !== 'object') return undefined
-    current = (current as SkNode)[key]
+  const keys = path.split('.')
+  let i = 0
+  for (; i < keys.length; i++) {
+    if (current === null || typeof current !== 'object') return []
+    const object = current as SkNode
+    if ('value' in object || 'values' in object) break
+    current = object[keys[i]!]
   }
-  if (current === null || typeof current !== 'object') return undefined
-  const entry = current as SkNode
-  const values = entry.values
-  let value: unknown
-  if (source !== undefined && values !== null && typeof values === 'object') {
-    const own = (values as SkNode)[source]
-    value =
-      own !== null && typeof own === 'object'
-        ? (own as SkNode).value
-        : undefined
-  } else if (
-    source === undefined ||
-    entry.$source === undefined ||
-    entry.$source === source
-  ) {
-    value = entry.value
+  if (current === null || typeof current !== 'object') return []
+  const leafNode = current as SkNode
+  const rest = keys.slice(i)
+  const follow = (value: unknown): unknown => {
+    let v = value
+    for (const key of rest) {
+      if (v === null || typeof v !== 'object') return undefined
+      v = (v as SkNode)[key]
+    }
+    return v === null ? undefined : v
   }
-  return value === null ? undefined : value
+  const values = leafNode.values
+  if (values !== null && typeof values === 'object') {
+    return Object.entries(values as SkNode)
+      .filter(([, entry]) => entry !== null && typeof entry === 'object')
+      .map(([source, entry]) => ({
+        source,
+        entry: entry as SkNode,
+        value: follow((entry as SkNode).value)
+      }))
+  }
+  return [
+    {
+      source:
+        typeof leafNode.$source === 'string' ? leafNode.$source : undefined,
+      entry: leafNode,
+      value: follow(leafNode.value)
+    }
+  ]
 }
 
-function sourcedNum(target: Target, path: string): number | undefined {
-  const value = fromSource(target.node, path, target.source)
+// A value from the message the report came in: the same source and the
+// same timestamp. A value the message did not carry, such as a heading
+// the target sent as not available, reads as not available, not as an
+// earlier message's.
+function fromReport(target: Target, path: string): unknown {
+  const { source, timestamp } = target.report
+  for (const candidate of entriesAt(target.node, path)) {
+    if (
+      candidate.source === source &&
+      candidate.entry.timestamp === timestamp
+    ) {
+      return candidate.value
+    }
+  }
+  return undefined
+}
+
+// The newest value that came in as an AIS message over a connection not
+// excluded: static data, which a target sends less often than its
+// position. Name, call sign and IMO number are kept without their source
+// in the data model and are read as they are.
+function fromReceiver(target: Target, path: string): unknown {
+  let newest: { value: unknown; at: number } | undefined
+  for (const candidate of entriesAt(target.node, path)) {
+    if (candidate.value === undefined) continue
+    if (!isAisMessage(candidate.entry, AIS_PGNS)) continue
+    if (isExcluded(candidate.source, target.excluded)) continue
+    const at =
+      typeof candidate.entry.timestamp === 'string'
+        ? Date.parse(candidate.entry.timestamp)
+        : NaN
+    const time = Number.isNaN(at) ? -Infinity : at
+    if (newest === undefined || time > newest.at) {
+      newest = { value: candidate.value, at: time }
+    }
+  }
+  return newest?.value
+}
+
+function asNum(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+function asStr(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function reportNum(target: Target, path: string): number | undefined {
+  return asNum(fromReport(target, path))
+}
+
+function receivedNum(target: Target, path: string): number | undefined {
+  return asNum(fromReceiver(target, path))
+}
+
+function receivedStr(target: Target, path: string): string | undefined {
+  return asStr(fromReceiver(target, path))
+}
+
 function sogKn(target: Target): number {
-  const sog = sourcedNum(target, 'navigation.speedOverGround')
+  const sog = reportNum(target, 'navigation.speedOverGround')
   if (sog === undefined) return AIS_SOG_NOT_AVAILABLE_KN
   return clamp(sog * 1.9438444924574, 0, AIS_SOG_MAX_KN)
 }
@@ -307,12 +388,12 @@ function normalizedDeg(rad: number): number {
 }
 
 function cogDeg(target: Target): number {
-  const cog = sourcedNum(target, 'navigation.courseOverGroundTrue')
+  const cog = reportNum(target, 'navigation.courseOverGroundTrue')
   return cog === undefined ? AIS_COG_NOT_AVAILABLE_DEG : normalizedDeg(cog)
 }
 
 function headingDeg(target: Target): number {
-  const heading = sourcedNum(target, 'navigation.headingTrue')
+  const heading = reportNum(target, 'navigation.headingTrue')
   return heading === undefined
     ? AIS_HEADING_NOT_AVAILABLE
     : normalizedDeg(heading)
@@ -330,8 +411,7 @@ export function rotField(rateOfTurnRadPerSec: number | undefined): number {
 }
 
 function navStatus(target: Target): number {
-  const value = fromSource(target.node, 'navigation.state', target.source)
-  const state = typeof value === 'string' && value !== '' ? value : undefined
+  const state = asStr(fromReport(target, 'navigation.state'))
   return state === undefined
     ? AIS_NAVSTATUS_DEFAULT
     : (NAV_STATUS[state] ?? AIS_NAVSTATUS_DEFAULT)
@@ -355,7 +435,7 @@ export function positionReport(target: Target): string[] {
           ...common,
           aistype: 1,
           navstatus: navStatus(target),
-          rot: rotField(sourcedNum(target, 'navigation.rateOfTurn'))
+          rot: rotField(reportNum(target, 'navigation.rateOfTurn'))
         })
       : new AisEncode({ ...common, aistype: 18 })
   return [encoded.nmea]
@@ -370,13 +450,13 @@ function atonReport(target: Target): string[] {
     lat: target.latitude,
     lon: target.longitude,
     accuracy: 0,
-    aid_type: num(node, 'atonType.id') ?? 0,
+    aid_type: receivedNum(target, 'atonType.id') ?? 0,
     atonname: aisText(str(node, 'name')),
     virtual_aid: leaf(node, 'virtual') === true ? 1 : 0,
     off_position: leaf(node, 'offPosition') === true ? 1 : 0,
     raim: 0,
     assigned: 0,
-    ...dimensions(node)
+    ...dimensions(target)
   })
   return [withPayloadBits(encoded.nmea, AIS_TYPE21_BITS)]
 }
@@ -399,8 +479,8 @@ export function staticReport(target: Target): string[] {
   const { node } = target
   const name = aisText(str(node, 'name'))
   const callsign = aisText(str(node, 'communication.callsignVhf'))
-  const shipType = num(node, 'design.aisShipType.id')
-  const dims = dimensions(node)
+  const shipType = receivedNum(target, 'design.aisShipType.id')
+  const dims = dimensions(target)
   // Any dimension known: a target may report its antenna position from
   // the bow (A) without the length that would give B.
   const hasDims =
@@ -409,14 +489,21 @@ export function staticReport(target: Target): string[] {
   if (target.kind === 'A') {
     const imo = str(node, 'registrations.imo')?.replace(/\D/g, '')
     const draft =
-      num(node, 'design.draft.current') ?? num(node, 'design.draft.maximum')
-    const destination = aisText(str(node, 'navigation.destination.commonName'))
+      receivedNum(target, 'design.draft.current') ??
+      receivedNum(target, 'design.draft.maximum')
+    const destination = aisText(
+      receivedStr(target, 'navigation.destination.commonName')
+    )
+    const voyageEta = eta(receivedStr(target, 'navigation.destination.eta'))
     if (
       name === undefined &&
       callsign === undefined &&
       !imo &&
       shipType === undefined &&
-      !hasDims
+      !hasDims &&
+      draft === undefined &&
+      destination === undefined &&
+      voyageEta === AIS_ETA_NOT_AVAILABLE
     ) {
       return []
     }
@@ -429,7 +516,7 @@ export function staticReport(target: Target): string[] {
       shipname: name,
       cargo: shipType ?? 0,
       ...dims,
-      ...eta(str(node, 'navigation.destination.eta')),
+      ...voyageEta,
       draught: draft === undefined ? 0 : clamp(draft, 0, AIS_DRAUGHT_MAX_M),
       destination
     })
@@ -472,26 +559,30 @@ function aisText(text: string | undefined): string | undefined {
 
 // A to D as the target reported them: the AIS decoder stores its antenna
 // offsets as sensors.ais.fromBow and fromCenter, which reproduce them.
-function dimensions(node: unknown): {
+// Each axis stands on its own: an offset known along one of them keeps
+// its values when the other is missing.
+function dimensions(target: Target): {
   dimA: number
   dimB: number
   dimC: number
   dimD: number
 } {
-  const length = num(node, 'design.length.overall') ?? 0
-  const beam = num(node, 'design.beam') ?? 0
-  const fromBow = num(node, 'sensors.ais.fromBow')
-  const fromCenter = num(node, 'sensors.ais.fromCenter')
+  const length = receivedNum(target, 'design.length.overall') ?? 0
+  const beam = receivedNum(target, 'design.beam') ?? 0
+  const fromBow = receivedNum(target, 'sensors.ais.fromBow')
+  const fromCenter = receivedNum(target, 'sensors.ais.fromCenter')
   const bowStern = (m: number) => clamp(Math.round(m), 0, AIS_DIM_BOW_STERN_MAX)
   const side = (m: number) => clamp(Math.round(m), 0, AIS_DIM_SIDE_MAX)
-  if (fromBow === undefined || fromCenter === undefined) {
-    return { dimA: 0, dimB: bowStern(length), dimC: 0, dimD: side(beam) }
-  }
   return {
-    dimA: bowStern(fromBow),
-    dimB: bowStern(length - fromBow),
-    dimC: side(beam / 2 + fromCenter),
-    dimD: side(beam / 2 - fromCenter)
+    ...(fromBow === undefined
+      ? { dimA: 0, dimB: bowStern(length) }
+      : { dimA: bowStern(fromBow), dimB: bowStern(length - fromBow) }),
+    ...(fromCenter === undefined
+      ? { dimC: 0, dimD: side(beam) }
+      : {
+          dimC: side(beam / 2 + fromCenter),
+          dimD: side(beam / 2 - fromCenter)
+        })
   }
 }
 

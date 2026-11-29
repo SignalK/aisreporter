@@ -17,18 +17,16 @@ describe('aisreporter plugin factory', () => {
     expect(plugin.start).to.be.a('function')
     expect(plugin.stop).to.be.a('function')
     expect(plugin.statusMessage).to.be.a('function')
-    expect(plugin.schema).to.be.an('object')
-    expect(plugin.schema.properties).to.have.all.keys(
+    expect(plugin.schema).to.be.a('function')
+    expect(plugin.schema().properties).to.have.all.keys(
       'endpoints',
       'updaterate',
       'staticupdaterate',
       'lastpositionupdaterate',
       'lastpositionupdate',
       'othervessels',
-      'othervesselsexcludedsources',
-      'othervesselsupdaterate',
-      'othervesselsstaticupdaterate',
-      'othervesselsmaxage'
+      'othervesselsexcludedconnections',
+      'othervesselsstaticupdaterate'
     )
   })
 

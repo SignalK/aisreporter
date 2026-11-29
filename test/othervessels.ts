@@ -3,9 +3,12 @@ import {
   fromConnection,
   fragment,
   positionReport,
+  positionReportOf,
   readTarget,
   rotField,
-  staticReport
+  staticReport,
+  type Report,
+  type TargetKind
 } from '../src/othervessels'
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -21,9 +24,49 @@ function decode(sentences: string[]) {
 }
 
 const NOW = '2026-11-29T06:00:00.000Z'
+const EARLIER = '2026-11-29T05:59:30.000Z'
+
+// Stamp every leaf of a fixture as the server stores the values of one
+// message: with its source, PGN and timestamp. Bare values (name, mmsi)
+// stay bare, as in the data model.
+function stamped<T>(
+  node: T,
+  source = 'n2k.43',
+  pgn = 129038,
+  timestamp = NOW
+): T {
+  const visit = (value: unknown) => {
+    if (value === null || typeof value !== 'object') return
+    const object = value as Record<string, unknown>
+    if ('value' in object) {
+      object.$source ??= source
+      object.pgn ??= pgn
+      object.timestamp ??= timestamp
+      return
+    }
+    Object.values(object).forEach(visit)
+  }
+  visit(node)
+  return node
+}
+
+function reportOf(node: any): Report {
+  const position = node.navigation.position
+  return {
+    context: 'vessels.urn:mrn:imo:mmsi:' + node.mmsi,
+    latitude: position.value.latitude,
+    longitude: position.value.longitude,
+    source: position.$source,
+    timestamp: position.timestamp
+  }
+}
+
+function targetOf(node: any, kind?: TargetKind, excluded: string[] = []) {
+  return readTarget(node, kind, reportOf(node), new Set(excluded))
+}
 
 function classA() {
-  return {
+  return stamped({
     mmsi: '227006760',
     name: 'Ever Given',
     communication: { callsignVhf: 'H3RC' },
@@ -42,12 +85,7 @@ function classA() {
       aisShipType: { value: { id: 70, name: 'Cargo' } }
     },
     navigation: {
-      position: {
-        value: { latitude: -22.25, longitude: 166.45 },
-        $source: 'n2k.43',
-        pgn: 129038,
-        timestamp: NOW
-      },
+      position: { value: { latitude: -22.25, longitude: 166.45 } },
       speedOverGround: { value: 5 },
       courseOverGroundTrue: { value: Math.PI / 2 },
       headingTrue: { value: Math.PI },
@@ -58,180 +96,187 @@ function classA() {
         eta: { value: '2026-12-01T08:30:00.000Z' }
       }
     }
-  }
+  })
 }
 
+const update = (source: unknown, $source = 'n2k.43', timestamp = NOW) => ({
+  source,
+  $source,
+  timestamp
+})
+const POSITION = { latitude: -22.25, longitude: 166.45 }
+const CONTEXT = 'vessels.urn:mrn:imo:mmsi:227006760'
+const NONE = new Set<string>()
+
 describe('other vessels: reading targets', () => {
-  it('reads a class A vessel with its position, source and timestamp', () => {
-    const target = readTarget(classA(), undefined)
-    expect(target).to.include({
+  it('reads a class A vessel with the position its report gave', () => {
+    expect(targetOf(classA())).to.include({
       mmsi: '227006760',
       kind: 'A',
       latitude: -22.25,
-      longitude: 166.45,
-      source: 'n2k.43',
-      timestamp: Date.parse(NOW)
+      longitude: 166.45
     })
   })
 
-  it('skips a vessel without AIS class, MMSI or position', () => {
+  it('skips a vessel without AIS class or MMSI', () => {
     const noClass = classA() as any
     delete noClass.sensors
-    expect(readTarget(noClass, undefined)).to.equal(undefined)
-    expect(readTarget({ ...classA(), mmsi: '1234' }, undefined)).to.equal(
+    expect(targetOf(noClass)).to.equal(undefined)
+    const badMmsi = classA() as any
+    badMmsi.mmsi = '1234'
+    expect(targetOf(badMmsi)).to.equal(undefined)
+  })
+
+  it('takes a report only from an AIS position message', () => {
+    for (const source of [
+      { label: 'n2k', pgn: 129038 },
+      { label: 'n2k', pgn: 129039 },
+      { label: 'n2k', pgn: 129040 },
+      { label: 'n2k', pgn: 129041 },
+      { label: 'ttyUSB0', sentence: 'VDM' }
+    ]) {
+      expect(
+        positionReportOf(CONTEXT, update(source), POSITION, NONE)
+      ).to.deep.equal({
+        context: CONTEXT,
+        ...POSITION,
+        source: 'n2k.43',
+        timestamp: NOW
+      })
+    }
+    for (const source of [
+      { label: 'n2k', pgn: 129025 },
+      { label: 'n2k', pgn: 129794 },
+      { label: 'ttyUSB0', sentence: 'VDO' },
+      { label: 'ttyUSB0', sentence: 'RMC' },
+      // A plugin, such as signalk-p2p bringing vessels from the internet.
+      { label: 'signalk-p2p', type: 'p2p' },
       undefined
-    )
-    const noPosition = classA() as any
-    noPosition.navigation.position.value = null
-    expect(readTarget(noPosition, undefined)).to.equal(undefined)
-  })
-
-  it('reads only a position that came in as an AIS message', () => {
-    for (const [pgn, sentence] of [
-      [129039, undefined],
-      [129040, undefined],
-      [undefined, 'VDM']
-    ] as const) {
-      const vessel = classA() as any
-      vessel.navigation.position.pgn = pgn
-      vessel.navigation.position.sentence = sentence
-      expect(readTarget(vessel, undefined)).to.not.equal(undefined)
-    }
-    for (const [pgn, sentence] of [
-      [undefined, undefined],
-      [129025, undefined],
-      [undefined, 'VDO'],
-      [undefined, 'RMC']
-    ] as const) {
-      const vessel = classA() as any
-      vessel.navigation.position.pgn = pgn
-      vessel.navigation.position.sentence = sentence
-      expect(readTarget(vessel, undefined)).to.equal(undefined)
+    ]) {
+      expect(
+        positionReportOf(CONTEXT, update(source), POSITION, NONE)
+      ).to.equal(undefined)
     }
   })
 
-  it('skips a target a plugin brought from the internet', () => {
-    const vessel = classA() as any
-    vessel.navigation.position = {
-      value: { latitude: -22.25, longitude: 166.45 },
-      $source: 'signalk-p2p.XX',
-      timestamp: NOW
-    }
-    expect(readTarget(vessel, undefined)).to.equal(undefined)
+  it('ignores the reports of an excluded connection', () => {
+    const feed = { label: 'aisfeed', sentence: 'VDM' }
+    expect(
+      positionReportOf(
+        CONTEXT,
+        update(feed, 'aisfeed.AI'),
+        POSITION,
+        new Set(['aisfeed'])
+      )
+    ).to.equal(undefined)
+    // The connection is taken from the label, whatever the $source says.
+    expect(
+      positionReportOf(
+        CONTEXT,
+        update(feed, 'renamed.AI'),
+        POSITION,
+        new Set(['aisfeed'])
+      )
+    ).to.equal(undefined)
+    // A source without a label is matched by its $source.
+    expect(
+      positionReportOf(
+        CONTEXT,
+        update({ sentence: 'VDM' }, 'my.feed.AI'),
+        POSITION,
+        new Set(['my.feed'])
+      )
+    ).to.equal(undefined)
   })
 
-  it('keeps the position the receiver heard when a plugin set a newer one', () => {
-    const vessel = classA() as any
-    const heard = '2026-11-29T05:59:30.000Z'
-    // The leaf keeps the earlier source's PGN when the plugin's update
-    // carries none, as Signal K stores it.
-    vessel.navigation.position = {
-      value: { latitude: -22.4, longitude: 166.6 },
-      $source: 'signalk-p2p.XX',
-      timestamp: NOW,
-      pgn: 129038,
-      values: {
-        'signalk-p2p.XX': {
-          value: { latitude: -22.4, longitude: 166.6 },
-          timestamp: NOW
+  it('skips a position at (0, 0) or outside the globe', () => {
+    for (const value of [
+      { latitude: 0, longitude: 0 },
+      { latitude: 91, longitude: 10 },
+      { latitude: 10, longitude: 181 },
+      null
+    ]) {
+      expect(
+        positionReportOf(CONTEXT, update({ pgn: 129038 }), value, NONE)
+      ).to.equal(undefined)
+    }
+  })
+
+  it('reads an aid to navigation with class ATON, never a base station', () => {
+    const atonOf = (aisClass: string) =>
+      stamped(
+        {
+          mmsi: '992271234',
+          sensors: { ais: { class: { value: aisClass } } },
+          navigation: {
+            position: { value: { latitude: -22.48, longitude: 166.47 } }
+          }
         },
-        'n2k.43': {
-          value: { latitude: -22.25, longitude: 166.45 },
-          pgn: 129038,
-          timestamp: heard
-        }
-      }
-    }
-    expect(readTarget(vessel, undefined)).to.include({
-      latitude: -22.25,
-      longitude: 166.45,
-      source: 'n2k.43',
-      timestamp: Date.parse(heard)
-    })
-  })
-
-  it('takes the newest position from a source not excluded', () => {
-    const vessel = classA() as any
-    const heard = '2026-11-29T05:59:30.000Z'
-    vessel.navigation.position = {
-      value: { latitude: -22.4, longitude: 166.6 },
-      $source: 'aisfeed.AI',
-      timestamp: NOW,
-      sentence: 'VDM',
-      values: {
-        'aisfeed.AI': {
-          value: { latitude: -22.4, longitude: 166.6 },
-          sentence: 'VDM',
-          timestamp: NOW
-        },
-        'n2k.43': {
-          value: { latitude: -22.25, longitude: 166.45 },
-          pgn: 129038,
-          timestamp: heard
-        }
-      }
-    }
-    const excludeFeed = (source: string) => fromConnection(source, 'aisfeed')
-    expect(readTarget(vessel, undefined, excludeFeed)).to.include({
-      latitude: -22.25,
-      source: 'n2k.43',
-      timestamp: Date.parse(heard)
-    })
-    expect(readTarget(vessel, undefined)).to.include({ source: 'aisfeed.AI' })
-    const all = () => true
-    expect(readTarget(vessel, undefined, all)).to.equal(undefined)
-  })
-
-  it('reads an aid to navigation from PGN 129041, never a base station', () => {
-    const atonFrom = (aisClass: string, pgn?: number, sentence?: string) => ({
-      mmsi: '992271234',
-      sensors: { ais: { class: { value: aisClass } } },
-      navigation: {
-        position: {
-          value: { latitude: -22.48, longitude: 166.47 },
-          $source: 'n2k.43',
-          timestamp: NOW,
-          ...(pgn === undefined ? {} : { pgn }),
-          ...(sentence === undefined ? {} : { sentence })
-        }
-      }
-    })
-    expect(readTarget(atonFrom('ATON', 129041), 'ATON')).to.include({
-      kind: 'ATON'
-    })
+        'n2k.43',
+        129041
+      )
+    expect(targetOf(atonOf('ATON'), 'ATON')).to.include({ kind: 'ATON' })
     // NMEA 0183 files a type 4 base station under atons with class BASE.
-    expect(readTarget(atonFrom('BASE', undefined, 'VDM'), 'ATON')).to.equal(
-      undefined
-    )
+    expect(targetOf(atonOf('BASE'), 'ATON')).to.equal(undefined)
     // An aid to navigation is never read as a vessel, nor a vessel as one.
-    expect(readTarget(atonFrom('ATON', 129041), undefined)).to.equal(undefined)
-    expect(readTarget(classA(), 'ATON')).to.equal(undefined)
+    expect(targetOf(atonOf('ATON'))).to.equal(undefined)
+    expect(targetOf(classA(), 'ATON')).to.equal(undefined)
   })
 
-  it('takes speed, course and status only from the source of the position', () => {
+  it("reads speed, course and status only from the report's own message", () => {
     const vessel = classA() as any
+    // signalk-p2p also sets the speed of vessels the receiver hears.
     vessel.navigation.speedOverGround = {
       value: 10,
       $source: 'signalk-p2p.XX',
+      timestamp: NOW,
       values: {
-        'signalk-p2p.XX': { value: 10 },
-        'n2k.43': { value: 5, pgn: 129038 }
+        'signalk-p2p.XX': { value: 10, timestamp: NOW },
+        'n2k.43': { value: 5, pgn: 129038, timestamp: NOW }
       }
     }
-    for (const path of [
-      'courseOverGroundTrue',
-      'headingTrue',
-      'rateOfTurn',
-      'state'
-    ]) {
-      vessel.navigation[path].$source = 'signalk-p2p.XX'
+    vessel.navigation.courseOverGroundTrue.$source = 'signalk-p2p.XX'
+    // The report carried no heading, rate of turn or status: the values
+    // in the model are an earlier message's.
+    for (const path of ['headingTrue', 'rateOfTurn', 'state']) {
+      vessel.navigation[path].timestamp = EARLIER
     }
-    const decoded = decode(positionReport(readTarget(vessel, undefined)!))
+    const decoded = decode(positionReport(targetOf(vessel)!))
     expect(decoded.sog).to.be.closeTo(9.7, 0.1)
     expect(decoded.cog).to.equal(360)
     expect(decoded.hdg).to.equal(511)
     expect(decoded.rot).to.equal(-128)
     expect(decoded.navstatus).to.equal(15)
+  })
+
+  it('reads static data only from AIS messages of connections not excluded', () => {
+    const vessel = classA() as any
+    vessel.design.draft = {
+      value: { current: 9 },
+      $source: 'aisfeed.AI',
+      sentence: 'VDM',
+      timestamp: NOW,
+      values: {
+        'aisfeed.AI': {
+          value: { current: 9 },
+          sentence: 'VDM',
+          timestamp: NOW
+        },
+        'n2k.43': { value: { current: 14.5 }, pgn: 129794, timestamp: EARLIER }
+      }
+    }
+    // A ship type only a plugin gave is not the receiver's.
+    vessel.design.aisShipType = {
+      value: { id: 70 },
+      $source: 'signalk-p2p.XX',
+      timestamp: NOW
+    }
+    const excluded = decode(
+      staticReport(targetOf(vessel, undefined, ['aisfeed'])!)
+    )
+    expect(excluded.draught).to.equal(14.5)
+    expect(excluded.cargo).to.equal(0)
+    expect(decode(staticReport(targetOf(vessel)!)).draught).to.equal(9)
   })
 
   it('matches a $source to its connection id, dots in the id included', () => {
@@ -241,23 +286,11 @@ describe('other vessels: reading targets', () => {
     expect(fromConnection('n2k2.43', 'n2k')).to.equal(false)
     expect(fromConnection(undefined, 'n2k')).to.equal(false)
   })
-
-  it('skips a position at (0, 0) or outside the globe', () => {
-    for (const value of [
-      { latitude: 0, longitude: 0 },
-      { latitude: 91, longitude: 10 },
-      { latitude: 10, longitude: 181 }
-    ]) {
-      const vessel = classA() as any
-      vessel.navigation.position.value = value
-      expect(readTarget(vessel, undefined)).to.equal(undefined)
-    }
-  })
 })
 
 describe('other vessels: encoding', () => {
   it('encodes a class A position as type 1 with status and rate of turn', () => {
-    const target = readTarget(classA(), undefined)!
+    const target = targetOf(classA())!
     const decoded = decode(positionReport(target))
     expect(decoded.aistype).to.equal(1)
     expect(decoded.mmsi).to.equal('227006760')
@@ -271,7 +304,7 @@ describe('other vessels: encoding', () => {
   })
 
   it('encodes class A static data as type 5 in two NMEA-length fragments', () => {
-    const sentences = staticReport(readTarget(classA(), undefined)!)
+    const sentences = staticReport(targetOf(classA())!)
     expect(sentences).to.have.length(2)
     for (const s of sentences) expect(s.length).to.be.at.most(82)
     const decoded = decode(sentences)
@@ -295,7 +328,7 @@ describe('other vessels: encoding', () => {
   it('encodes class B as type 18 and type 24 parts A and B', () => {
     const vessel = classA() as any
     vessel.sensors.ais.class.value = 'B'
-    const target = readTarget(vessel, undefined)!
+    const target = targetOf(vessel)!
     expect(decode(positionReport(target)).aistype).to.equal(18)
     const statics = staticReport(target).map((s) => new AisDecode(s))
     expect(statics.map((d: any) => [d.aistype, d.part])).to.deep.equal([
@@ -306,20 +339,20 @@ describe('other vessels: encoding', () => {
   })
 
   it('encodes an aid to navigation as type 21', () => {
-    const aton = {
-      mmsi: '992271234',
-      name: 'Amedee',
-      atonType: { value: { id: 3, name: 'Fixed light' } },
-      sensors: { ais: { class: { value: 'ATON' } } },
-      navigation: {
-        position: {
-          value: { latitude: -22.48, longitude: 166.47 },
-          sentence: 'VDM',
-          timestamp: NOW
+    const aton = stamped(
+      {
+        mmsi: '992271234',
+        name: 'Amedee',
+        atonType: { value: { id: 3, name: 'Fixed light' } },
+        sensors: { ais: { class: { value: 'ATON' } } },
+        navigation: {
+          position: { value: { latitude: -22.48, longitude: 166.47 } }
         }
-      }
-    }
-    const target = readTarget(aton, 'ATON')!
+      },
+      'n2k.43',
+      129041
+    )
+    const target = targetOf(aton, 'ATON')!
     const sentences = positionReport(target)
     for (const s of sentences) expect(s.length).to.be.at.most(82)
     const decoded = decode(sentences)
@@ -335,15 +368,44 @@ describe('other vessels: encoding', () => {
   it('sends class B part B when only the antenna offset from the bow is known', () => {
     const vessel = classA() as any
     vessel.sensors.ais.class.value = 'B'
+    delete vessel.sensors.ais.fromCenter
     delete vessel.communication
     delete vessel.design
-    const statics = staticReport(readTarget(vessel, undefined)!).map(
-      (s) => new AisDecode(s)
-    )
+    const statics = staticReport(targetOf(vessel)!).map((s) => new AisDecode(s))
     expect(statics.map((d: any) => [d.aistype, d.part])).to.deep.equal([
       [24, 0],
       [24, 1]
     ])
+    expect([statics[1].dimA, statics[1].dimB]).to.deep.equal([50, 0])
+  })
+
+  it('keeps each axis of the antenna offset on its own', () => {
+    const vessel = classA() as any
+    vessel.design.length.value.overall = 100
+    vessel.sensors.ais.fromBow.value = 25
+    delete vessel.sensors.ais.fromCenter
+    const statics = decode(staticReport(targetOf(vessel)!))
+    expect([
+      statics.dimA,
+      statics.dimB,
+      statics.dimC,
+      statics.dimD
+    ]).to.deep.equal([25, 75, 0, 58])
+  })
+
+  it('sends class A type 5 when only voyage data is known', () => {
+    const vessel = classA() as any
+    delete vessel.name
+    delete vessel.communication
+    delete vessel.registrations
+    delete vessel.design
+    delete vessel.sensors.ais.fromBow
+    delete vessel.sensors.ais.fromCenter
+    const statics = decode(staticReport(targetOf(vessel)!))
+    expect(statics.aistype).to.equal(5)
+    expect(statics.destination).to.equal('NOUMEA')
+    vessel.navigation.destination = {}
+    expect(staticReport(targetOf(vessel)!)).to.deep.equal([])
   })
 
   it('caps speed, draught and dimensions at the largest value their fields hold', () => {
@@ -354,7 +416,7 @@ describe('other vessels: encoding', () => {
     vessel.design.beam.value = 200
     vessel.sensors.ais.fromBow.value = 20
     vessel.sensors.ais.fromCenter.value = 0
-    const target = readTarget(vessel, undefined)!
+    const target = targetOf(vessel)!
     expect(decode(positionReport(target)).sog).to.equal(102.2)
     const statics = decode(staticReport(target))
     expect(statics.draught).to.equal(25.5)

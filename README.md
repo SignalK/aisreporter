@@ -14,20 +14,25 @@ position-report type 18 + static-data type 24) from Signal K paths. It
 does **not** require a real AIS receiver or transceiver.
 
 If your boat has an AIS receiver, the plugin also reports the vessels
-and aids to navigation it receives, encoded from the Signal K data
-model the same way: class A as types 1 and 5, class B as types 18 and
-24, aids to navigation as type 21. It sends a target only while it is
-heard: when its position changed, and a target that does not move,
-such as a vessel at anchor or an aid to navigation, again every three
-minutes as long as new reports of it come in.
+and aids to navigation it receives, so your boat contributes them to
+the aggregators like a receiving station. This is what makes an AIS on
+NMEA 2000 usable for that: the aggregators take NMEA 0183 AIS
+sentences, and the plugin encodes them from the Signal K data model
+the same way as the own vessel's, class A as types 1 and 5, class B as
+types 18 and 24, aids to navigation as type 21. Each position report is
+passed on as it comes in, at the pace the target sends it; static data
+goes out with a target's first report and then at the static rate.
 
 Aggregators accept only data from your own receiver, so the plugin
 reports only targets whose position came in as an AIS message: NMEA
 2000 PGN 129038, 129039, 129040 or 129041, or an NMEA 0183 VDM
 sentence. Targets that a plugin adds, such as the vessels
 `signalk-p2p` brings from the internet, are left out without any
-setting. Only if a connection itself brings AIS from the internet, list
-it under _Ignore other vessels' reports from these connections_.
+setting. Only if a connection itself brings AIS from the internet, pick
+it under _Ignore other vessels' reports from these connections_. Speed,
+course and heading come from the same message as the position, and
+static data from AIS messages, except name, call sign and IMO number,
+which Signal K keeps without their source.
 
 ## Installation
 
@@ -59,18 +64,16 @@ with Node `>=22`.
 
 ### Options
 
-| Key                            | Default | Meaning                                                                                                               |
-| ------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------- |
-| `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                                         |
-| `updaterate`                   | `60` s  | Position report interval (debounced).                                                                                 |
-| `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                                             |
-| `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked).                |
-| `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                                           |
-| `othervessels`                 | `true`  | Also report the other vessels and aids to navigation in the Signal K data model.                                      |
-| `othervesselsexcludedsources`  | `[]`    | Connection ids whose reports of other vessels are ignored; a target the own receiver also heard is still reported.    |
-| `othervesselsupdaterate`       | `30` s  | Position report interval for other vessels; a target that has not moved is re-sent every 3 minutes while it is heard. |
-| `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                                             |
-| `othervesselsmaxage`           | `180` s | A target whose position is older than this is not reported.                                                           |
+| Key                               | Default | Meaning                                                                                                |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------ |
+| `endpoints`                       | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                          |
+| `updaterate`                      | `60` s  | Position report interval (debounced).                                                                  |
+| `staticupdaterate`                | `360` s | Static info (name, dimensions, callsign) report interval.                                              |
+| `lastpositonupdate`               | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked). |
+| `lastpositonupdaterate`           | `180` s | Interval of the last-known-position resend.                                                            |
+| `othervessels`                    | `true`  | Also report the other vessels and aids to navigation your own AIS receives.                            |
+| `othervesselsexcludedconnections` | `[]`    | Connections (picked from a list) whose reports of other vessels are ignored.                           |
+| `othervesselsstaticupdaterate`    | `360` s | Static report interval for other vessels.                                                              |
 
 The static info written into AIS messages is read from these Signal K
 paths, in addition to the vessel MMSI and name:

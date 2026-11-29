@@ -15,13 +15,21 @@
 
 import { AisEncode } from 'ggencoder'
 import * as dgram from 'dgram'
-import type { Plugin, Position, ServerAPI } from '@signalk/server-api'
+import type {
+  Context,
+  Delta,
+  Path,
+  Plugin,
+  Position,
+  ServerAPI
+} from '@signalk/server-api'
 import {
-  fromConnection,
   positionReport,
+  positionReportOf,
   readTarget,
   staticReport,
-  type Target
+  type Report,
+  type TargetKind
 } from './othervessels'
 
 // Some GPS / chartplotter sources emit (0, 0) as a sentinel when they
@@ -43,9 +51,31 @@ function isNullIsland(position: Position): boolean {
 // pinging aggregators with ghost static data.
 const STATIC_MAX_STALE_MS = 10 * 60 * 1000
 
-// How often another vessel that has not moved is reported again while it
-// is still heard: the 3 minutes of a class A at anchor or moored.
-const UNMOVED_RESEND_MS = 3 * 60 * 1000
+// A position report older than this is not passed on: a replay of cached
+// values on subscribe, or a log played back, is not what the receiver
+// hears now.
+const MAX_REPORT_AGE_MS = 3 * 60 * 1000
+// The same report heard twice within this time, as by two receivers on
+// the bus, goes out once.
+const DUPLICATE_WINDOW_MS = 2 * 1000
+// AIS gives positions in 1/10000 minute. The same message decoded from
+// NMEA 2000 and from NMEA 0183 can differ below that, so two reports are
+// compared at it.
+const AIS_POSITION_UNITS_PER_DEG = 600000
+function samePosition(
+  a: { latitude: number; longitude: number },
+  b: { latitude: number; longitude: number }
+): boolean {
+  return (
+    Math.round(a.latitude * AIS_POSITION_UNITS_PER_DEG) ===
+      Math.round(b.latitude * AIS_POSITION_UNITS_PER_DEG) &&
+    Math.round(a.longitude * AIS_POSITION_UNITS_PER_DEG) ===
+      Math.round(b.longitude * AIS_POSITION_UNITS_PER_DEG)
+  )
+}
+// setInterval takes at most a signed 32-bit delay in milliseconds; Node
+// runs a longer one after 1 ms.
+const MAX_TIMER_SECONDS = Math.floor(2147483647 / 1000)
 
 // AIS "not available" sentinels for a type-18 report's SOG and COG fields.
 // When Signal K lacks a value the plugin must send the spec sentinel:
@@ -81,7 +111,12 @@ const LEGACY_KEYS: Readonly<Record<string, string>> = {
 // pathologically tight setInterval that hammers aggregators. A 0 from
 // the schema is treated as "use default" rather than "send constantly".
 function sanitizeRateSeconds(value: unknown, defaultSeconds: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > MAX_TIMER_SECONDS
+  ) {
     return defaultSeconds
   }
   return value
@@ -157,13 +192,15 @@ const createPlugin = function (app: ServerAPI) {
   // with empty slots while the plugin is in fact disabled because of a
   // missing mmsi or an outdated server.
   let lastStartError: string | undefined
-  let otherPositionTimer: NodeJS.Timeout | undefined
   let otherStaticTimer: NodeJS.Timeout | undefined
-  // Per MMSI: the position last sent and when, so an unchanged target is
-  // not re-sent and only recently reported targets get static reports.
+  let otherUnsubscribes: Array<() => void> = []
+  // Bumped on every stop, so a report deferred before it is dropped.
+  let otherRun = 0
+  // Per MMSI: the report last sent and when, so a duplicate is not re-sent
+  // and only recently reported targets get static reports.
   const otherSent = new Map<
     string,
-    { latitude: number; longitude: number; timestamp: number; at: number }
+    { report: Report; kind: TargetKind; at: number }
   >()
 
   const plugin: Plugin & { started: boolean } = {
@@ -309,10 +346,9 @@ const createPlugin = function (app: ServerAPI) {
         clearInterval(lastPositionTimer)
         lastPositionTimer = undefined
       }
-      if (otherPositionTimer) {
-        clearInterval(otherPositionTimer)
-        otherPositionTimer = undefined
-      }
+      otherUnsubscribes.forEach((unsubscribe) => unsubscribe())
+      otherUnsubscribes = []
+      otherRun++
       if (otherStaticTimer) {
         clearInterval(otherStaticTimer)
         otherStaticTimer = undefined
@@ -338,8 +374,13 @@ const createPlugin = function (app: ServerAPI) {
     statusMessage: function () {
       if (lastStartError !== undefined) return lastStartError
       const own = `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
-      return otherSent.size > 0
-        ? `${own} Other vessels: ${otherSent.size} reported in the last 10 minutes`
+      const now = Date.now()
+      let reported = 0
+      for (const sent of otherSent.values()) {
+        if (now - sent.at <= STATIC_MAX_STALE_MS) reported++
+      }
+      return reported > 0
+        ? `${own} Other vessels: ${reported} reported in the last 10 minutes`
         : own
     },
     started: false,
@@ -347,7 +388,7 @@ const createPlugin = function (app: ServerAPI) {
     name: 'Ais Reporter',
     description:
       "Plugin that reports self's position, and the AIS targets it receives, periodically to Marine Traffic and/or AISHub via UDP AIS messages",
-    schema: {
+    schema: () => ({
       type: 'object',
       properties: {
         endpoints: {
@@ -397,51 +438,64 @@ const createPlugin = function (app: ServerAPI) {
             'Also report the other vessels and aids to navigation received by your own AIS',
           default: true
         },
-        othervesselsexcludedsources: {
+        othervesselsexcludedconnections: {
           type: 'array',
           title:
-            "Ignore other vessels' reports from these connections. Only targets received as AIS messages are reported, never those a plugin adds; list a connection here only if it brings AIS from the internet.",
-          items: { type: 'string', title: 'Connection id' },
+            "Ignore other vessels' reports from these connections. Only targets received as AIS messages are reported, never those a plugin adds; pick a connection here only if it brings AIS from the internet.",
+          items: connectionItems(),
+          uniqueItems: true,
           default: []
-        },
-        othervesselsupdaterate: {
-          type: 'number',
-          title: 'Other vessels: Position Update Rate (s)',
-          default: 30
         },
         othervesselsstaticupdaterate: {
           type: 'number',
           title: 'Other vessels: Static Update Rate (s)',
           default: 360
-        },
-        othervesselsmaxage: {
-          type: 'number',
-          title: 'Other vessels: skip targets not heard for (s)',
-          default: 180
         }
       }
-    }
+    })
   }
 
   return plugin
 
+  // The connections the server has data from (an NMEA 2000 or NMEA 0183
+  // connection records its type in the sources tree; a plugin's source
+  // does not), to pick from in the plugin settings. A connection saved
+  // earlier stays on the list while it is not delivering data.
+  function connectionItems(): Record<string, unknown> {
+    const ids = new Set<string>()
+    const sources = app.getPath?.('sources') as unknown
+    if (sources !== null && typeof sources === 'object') {
+      for (const [id, source] of Object.entries(sources)) {
+        const type = (source as { type?: unknown } | null)?.type
+        if (type === 'NMEA2000' || type === 'NMEA0183') ids.add(id)
+      }
+    }
+    const options = app.readPluginOptions?.() as
+      { configuration?: Record<string, unknown> } | undefined
+    const saved = options?.configuration?.othervesselsexcludedconnections
+    if (Array.isArray(saved)) {
+      for (const id of saved) if (typeof id === 'string' && id) ids.add(id)
+    }
+    return ids.size > 0
+      ? { type: 'string', title: 'Connection', enum: [...ids].sort() }
+      : { type: 'string', title: 'Connection id' }
+  }
+
   function startOtherVessels(ownMmsi: string, cfg: Record<string, any>) {
-    const updateRateSec = sanitizeRateSeconds(cfg.othervesselsupdaterate, 30)
     const staticRateSec = sanitizeRateSeconds(
       cfg.othervesselsstaticupdaterate,
       360
     )
-    const maxAgeMs = sanitizeRateSeconds(cfg.othervesselsmaxage, 180) * 1000
-    const excludedSources: string[] = Array.isArray(
-      cfg.othervesselsexcludedsources
+    const excluded = new Set<string>(
+      Array.isArray(cfg.othervesselsexcludedconnections)
+        ? cfg.othervesselsexcludedconnections.filter(
+            (id: unknown): id is string => typeof id === 'string' && id !== ''
+          )
+        : []
     )
-      ? cfg.othervesselsexcludedsources.filter(
-          (s: unknown): s is string => typeof s === 'string' && s !== ''
-        )
-      : []
-    const excluded = (source: string) =>
-      excludedSources.some((id) => fromConnection(source, id))
     const endpoints: Endpoint[] = cfg.endpoints
+    const selfContext = 'vessels.' + app.selfId
+    const run = otherRun
 
     const send = (messages: string[]) => {
       for (const nmea of messages) {
@@ -451,67 +505,97 @@ const createPlugin = function (app: ServerAPI) {
       }
     }
 
-    type HeardTarget = Target & { timestamp: number }
-    const currentTargets = (): Map<string, HeardTarget> => {
-      const now = Date.now()
-      const targets = new Map<string, HeardTarget>()
-      const add = (tree: unknown, aton: boolean) => {
-        if (tree === null || typeof tree !== 'object') return
-        for (const [context, node] of Object.entries(tree)) {
-          if (context === app.selfId) continue
-          const target = readTarget(node, aton ? 'ATON' : undefined, excluded)
-          if (
-            target === undefined ||
-            target.mmsi === ownMmsi ||
-            target.timestamp === undefined ||
-            now - target.timestamp > maxAgeMs
-          ) {
-            continue
-          }
-          targets.set(target.mmsi, { ...target, timestamp: target.timestamp })
-        }
+    const kindOf = (context: string): TargetKind | undefined =>
+      context.startsWith('atons.') ? 'ATON' : undefined
+
+    const forward = (report: Report) => {
+      if (run !== otherRun) return
+      try {
+        forwardReport(report)
+      } catch (err) {
+        // Deferred out of the server's guarded callback: an exception here
+        // would otherwise go uncaught.
+        error(`other vessels: ${String(err)}`)
       }
-      add(app.getPath('vessels'), false)
-      add(app.getPath('atons'), true)
-      return targets
     }
 
-    otherPositionTimer = setInterval(() => {
+    const forwardReport = (report: Report) => {
       const now = Date.now()
-      for (const target of currentTargets().values()) {
-        const last = otherSent.get(target.mmsi)
-        // A target that does not move (at anchor, an aid to navigation)
-        // still reports; pass that on at the pace a moored class A
-        // reports, or aggregators drop it as lost.
-        if (
-          last?.latitude === target.latitude &&
-          last.longitude === target.longitude &&
-          (target.timestamp <= last.timestamp ||
-            now - last.at < UNMOVED_RESEND_MS)
-        ) {
-          continue
+      const age = now - Date.parse(report.timestamp)
+      if (!(age <= MAX_REPORT_AGE_MS)) return
+      const target = readTarget(
+        app.getPath(report.context),
+        kindOf(report.context),
+        report,
+        excluded
+      )
+      if (target === undefined || target.mmsi === ownMmsi) return
+      const last = otherSent.get(target.mmsi)
+      if (
+        last !== undefined &&
+        samePosition(last.report, report) &&
+        now - last.at < DUPLICATE_WINDOW_MS
+      ) {
+        return
+      }
+      send(positionReport(target))
+      otherSent.set(target.mmsi, { report, kind: target.kind, at: now })
+      if (last === undefined) send(staticReport(target))
+    }
+
+    // Each position report goes out as it comes in. The server notifies
+    // before it stores the delta in the data model, so the report waits
+    // for that: the speed, course and heading of the same message are
+    // then in the model to read.
+    const onDelta = (delta: Delta) => {
+      const context = delta.context
+      if (typeof context !== 'string' || context === selfContext) return
+      for (const update of delta.updates ?? []) {
+        if (!('values' in update)) continue
+        for (const pathValue of update.values) {
+          if (pathValue.path !== 'navigation.position') continue
+          const report = positionReportOf(
+            context,
+            update,
+            pathValue.value,
+            excluded
+          )
+          if (report !== undefined) setImmediate(() => forward(report))
         }
-        send(positionReport(target))
-        otherSent.set(target.mmsi, {
-          latitude: target.latitude,
-          longitude: target.longitude,
-          timestamp: target.timestamp,
-          at: now
-        })
-        if (last === undefined) send(staticReport(target))
       }
-      for (const [mmsi, sent] of otherSent) {
-        if (now - sent.at > STATIC_MAX_STALE_MS) otherSent.delete(mmsi)
-      }
-    }, updateRateSec * 1000)
+    }
+    for (const context of ['vessels.*', 'atons.*']) {
+      app.subscriptionmanager.subscribe(
+        {
+          context: context as Context,
+          subscribe: [
+            { path: 'navigation.position' as Path, policy: 'instant' }
+          ],
+          // Every receiver's report, not only the preferred source's.
+          sourcePolicy: 'all'
+        },
+        otherUnsubscribes,
+        (err) => error(`other vessels subscription: ${String(err)}`),
+        onDelta
+      )
+    }
 
     // Static reports only for targets whose position went out recently, as
-    // for the own vessel: the position timer's cleanup may run seldom.
+    // for the own vessel.
     otherStaticTimer = setInterval(() => {
       const now = Date.now()
-      for (const target of currentTargets().values()) {
-        const sent = otherSent.get(target.mmsi)
-        if (sent !== undefined && now - sent.at <= STATIC_MAX_STALE_MS) {
+      for (const [mmsi, sent] of otherSent) {
+        if (now - sent.at > STATIC_MAX_STALE_MS) {
+          otherSent.delete(mmsi)
+          continue
+        }
+        const target = readTarget(
+          app.getPath(sent.report.context),
+          sent.kind === 'ATON' ? 'ATON' : undefined,
+          sent.report,
+          excluded
+        )
+        if (target !== undefined && target.mmsi === mmsi) {
           send(staticReport(target))
         }
       }
