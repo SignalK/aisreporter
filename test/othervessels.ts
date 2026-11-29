@@ -354,6 +354,9 @@ describe('other vessels: encoding', () => {
     expect([decoded.aidtype, decoded.virtual, decoded.offpos]).to.deep.equal([
       3, 1, 0
     ])
+    // The second of the report, which a receiver needs to read the
+    // off-position flag; ggencoder alone writes 60.
+    expect(decoded.utc).to.equal(new Date(NOW).getUTCSeconds())
     expect(decoded.lat).to.be.closeTo(-22.48, 1e-4)
     // 272 bits: what the type requires; gpsd rejects a shorter one.
     const fields = sentences[0]!.split('*')[0]!.split(',')
@@ -402,6 +405,56 @@ describe('other vessels: encoding', () => {
     expect(statics.destination).to.equal('NOUMEA')
     vessel.navigation.destination = {}
     expect(staticReport(targetOf(vessel)!)).to.deep.equal([])
+  })
+
+  it('sends the off-position flag of an aid with the second it was heard', () => {
+    const aton = stamped(
+      {
+        mmsi: '992271234',
+        sensors: { ais: { class: { value: 'ATON' } } },
+        offPosition: { value: true },
+        navigation: {
+          position: { value: { latitude: -22.48, longitude: 166.47 } }
+        }
+      },
+      'n2k.43',
+      129041,
+      '2026-11-29T06:00:37.000Z'
+    )
+    const decoded = decode(positionReport(targetOf(aton, 'ATON')!))
+    expect([decoded.utc, decoded.offpos]).to.deep.equal([37, 1])
+  })
+
+  it('reads the towing states as n2k-signalk writes them', () => {
+    for (const [state, status] of [
+      ['towing astern', 11],
+      ['pushing ahead or towing alongside', 12],
+      ['power-driven vessel towing astern', 11]
+    ] as const) {
+      const vessel = classA() as any
+      vessel.navigation.state.value = state
+      expect(decode(positionReport(targetOf(vessel)!)).navstatus).to.equal(
+        status
+      )
+    }
+  })
+
+  it('leaves the mothership field of an auxiliary craft empty', () => {
+    const craft = classA() as any
+    craft.mmsi = '982271234'
+    craft.sensors.ais.class.value = 'B'
+    delete craft.communication
+    delete craft.design.aisShipType
+    // Dimensions alone send no part B for an auxiliary craft.
+    expect(
+      staticReport(targetOf(craft)!).map((s) => new AisDecode(s).part)
+    ).to.deep.equal([0])
+    craft.communication = { callsignVhf: 'TENDER' }
+    const partB = staticReport(targetOf(craft)!)
+      .map((s) => new AisDecode(s))
+      .find((d: any) => d.part === 1)
+    // Decoders read the field as the mothership's MMSI for a 98... craft.
+    expect(partB.mothership).to.equal('000000000')
   })
 
   it('caps speed, draught and dimensions at the largest value their fields hold', () => {

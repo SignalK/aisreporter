@@ -82,6 +82,11 @@ const AIS_DRAUGHT_MAX_M = 25.5
 // type's 272 bits (the last one spare); decoders such as gpsd reject the
 // shorter message.
 const AIS_TYPE21_BITS = 272
+// The UTC second of a type 21 report, which ggencoder always writes as 60
+// ("not available"); a receiver reads the off-position flag only with a
+// second of 0 to 59.
+const AIS_TYPE21_UTC_SECOND_BIT = 253
+const AIS_TYPE21_UTC_SECOND_BITS = 6
 const AIS_COG_NOT_AVAILABLE_DEG = 360
 const AIS_HEADING_NOT_AVAILABLE = 511
 // ROT field: signed 8 bit, -128 is "no turn information available".
@@ -110,6 +115,9 @@ const NAV_STATUS: Readonly<Record<string, number>> = {
   'hazardous material wing in ground': 10,
   'power-driven vessel towing astern': 11,
   'power-driven vessel pushing ahead or towing alongside': 12,
+  // n2k-signalk's short forms of 11 and 12.
+  'towing astern': 11,
+  'pushing ahead or towing alongside': 12,
   'ais-sart': 14,
   default: 15
 }
@@ -460,6 +468,10 @@ export function positionReport(target: Target): string[] {
 
 function atonReport(target: Target): string[] {
   const { node } = target
+  const heard = Date.parse(target.report.timestamp)
+  const second = Number.isNaN(heard)
+    ? undefined
+    : new Date(heard).getUTCSeconds()
   const encoded = new AisEncode({
     aistype: 21,
     repeat: 0,
@@ -470,12 +482,56 @@ function atonReport(target: Target): string[] {
     aid_type: receivedNum(target, 'atonType.id') ?? 0,
     atonname: aisText(str(node, 'name')),
     virtual_aid: fromReport(target, 'virtual') === true ? 1 : 0,
-    off_position: fromReport(target, 'offPosition') === true ? 1 : 0,
+    off_position:
+      second !== undefined && fromReport(target, 'offPosition') === true
+        ? 1
+        : 0,
     raim: 0,
     assigned: 0,
     ...dimensions(target)
   })
-  return [withPayloadBits(encoded.nmea, AIS_TYPE21_BITS)]
+  const sentence = withPayloadBits(encoded.nmea, AIS_TYPE21_BITS)
+  return [
+    second === undefined
+      ? sentence
+      : withPayloadField(
+          sentence,
+          AIS_TYPE21_UTC_SECOND_BIT,
+          AIS_TYPE21_UTC_SECOND_BITS,
+          second
+        )
+  ]
+}
+
+// Overwrite `length` bits from `start` of a one-sentence message's
+// payload with `value`, in AIS 6-bit armoring, with a new checksum.
+function withPayloadField(
+  nmea: string,
+  start: number,
+  length: number,
+  value: number
+): string {
+  const fields = nmea.slice(0, nmea.indexOf('*')).split(',')
+  const payload = fields[5] ?? ''
+  const bits = [...payload]
+    .map((c) => {
+      const v = c.charCodeAt(0) - 48
+      return (v > 40 ? v - 8 : v).toString(2).padStart(6, '0')
+    })
+    .join('')
+  if (start + length > bits.length) return nmea
+  const patched =
+    bits.slice(0, start) +
+    value.toString(2).padStart(length, '0') +
+    bits.slice(start + length)
+  let armored = ''
+  for (let i = 0; i < patched.length; i += 6) {
+    const v = parseInt(patched.slice(i, i + 6), 2)
+    armored += String.fromCharCode(v < 40 ? v + 48 : v + 56)
+  }
+  fields[5] = armored
+  const body = fields.join(',')
+  return body + '*' + checksum(body)
 }
 
 // Re-state how many bits of the last payload character are fill, for a
@@ -539,6 +595,11 @@ export function staticReport(target: Target): string[] {
     })
     return fragment(encoded.nmea)
   }
+  // An auxiliary craft (MMSI 98...) carries its mothership's MMSI where
+  // other vessels carry their dimensions. The data model does not hold
+  // that MMSI, so the field stays 0 and no part B goes out for it alone.
+  const auxiliary = target.mmsi.startsWith('98')
+  const partBDims = auxiliary ? { dimA: 0, dimB: 0, dimC: 0, dimD: 0 } : dims
   const messages: string[] = []
   if (name !== undefined) {
     messages.push(
@@ -551,7 +612,11 @@ export function staticReport(target: Target): string[] {
       }).nmea
     )
   }
-  if (shipType !== undefined || callsign !== undefined || hasDims) {
+  if (
+    shipType !== undefined ||
+    callsign !== undefined ||
+    (hasDims && !auxiliary)
+  ) {
     messages.push(
       new AisEncode({
         aistype: 24,
@@ -560,7 +625,7 @@ export function staticReport(target: Target): string[] {
         mmsi: target.mmsi,
         cargo: shipType ?? 0,
         callsign,
-        ...dims
+        ...partBDims
       }).nmea
     )
   }

@@ -1889,7 +1889,10 @@ describe('aisreporter other vessels', () => {
     const t = await harness()
     const ts = now()
     t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
-    t.deliver(message(B, NMEA2000(129039), ts), node('503123456', 'B', ts))
+    t.deliver(
+      message(B, NMEA2000(129039), ts, { 'navigation.speedOverGround': 2 }),
+      node('503123456', 'B', ts)
+    )
     const decoded = await t.sent((d) => d.length >= 2)
     await t.done()
     const positions = decoded.filter((d: any) => [1, 18].includes(d.aistype))
@@ -1897,7 +1900,7 @@ describe('aisreporter other vessels', () => {
       '1:227006760',
       '18:503123456'
     ])
-    expect(positions[0].sog).to.be.closeTo(9.7, 0.1)
+    expect(positions.map((d: any) => d.sog)).to.deep.equal([9.7, 3.9])
   })
 
   it('keeps the speed of each message when two of a target come in one turn', async () => {
@@ -2209,7 +2212,21 @@ describe('aisreporter other vessels', () => {
   })
 
   it('falls back to the default for an interval longer than setInterval takes', async () => {
-    const t = await harness({ othervesselsstaticupdaterate: 1e10 })
+    const delays: number[] = []
+    const origSetInterval = global.setInterval
+    global.setInterval = ((fn: () => void, ms: number) => {
+      delays.push(ms)
+      return origSetInterval(fn, ms)
+    }) as typeof global.setInterval
+    let t: Awaited<ReturnType<typeof harness>>
+    try {
+      t = await harness({ othervesselsstaticupdaterate: 1e10 })
+    } finally {
+      global.setInterval = origSetInterval
+    }
+    // The other vessels' static timer runs at its default of 360 s.
+    expect(delays).to.include(360 * 1000)
+    expect(delays.every((ms) => ms <= 2147483647)).to.equal(true)
     const ts = now()
     t.deliver(
       message(B, NMEA2000(129039), ts),
