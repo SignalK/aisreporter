@@ -193,7 +193,13 @@ const createPlugin = function (app: ServerAPI) {
   // and only recently reported targets get static reports.
   const otherSent = new Map<
     string,
-    { report: Report; kind: TargetKind; nmea: string; at: number }
+    {
+      report: Report
+      kind: TargetKind
+      at: number
+      // The sentences sent within the duplicate window, each with when.
+      recent: Array<{ nmea: string; at: number }>
+    }
   >()
 
   const plugin: Plugin & { started: boolean } = {
@@ -529,16 +535,22 @@ const createPlugin = function (app: ServerAPI) {
       const sentences = positionReport(target)
       const nmea = sentences.join('\n')
       const last = otherSent.get(target.mmsi)
-      if (
-        last !== undefined &&
-        last.nmea === nmea &&
-        now - last.at < DUPLICATE_WINDOW_MS
-      ) {
-        return
-      }
+      // A target whose last report is older than the stale window counts
+      // as new, whenever the record was last pruned.
+      const known = last !== undefined && now - last.at <= STATIC_MAX_STALE_MS
+      const recent = known
+        ? last.recent.filter((sent) => now - sent.at < DUPLICATE_WINDOW_MS)
+        : []
+      if (recent.some((sent) => sent.nmea === nmea)) return
       send(sentences)
-      otherSent.set(target.mmsi, { report, kind: target.kind, nmea, at: now })
-      if (last === undefined) send(staticReport(target))
+      recent.push({ nmea, at: now })
+      otherSent.set(target.mmsi, {
+        report,
+        kind: target.kind,
+        at: now,
+        recent
+      })
+      if (!known) send(staticReport(target))
     }
 
     // A message's values reach the subscription one path at a time, all
@@ -556,11 +568,13 @@ const createPlugin = function (app: ServerAPI) {
       pending.clear()
       if (run !== otherRun) return
       try {
+        // Pruned first, so a target heard again after a long silence gets
+        // its static data with its first report, as a new one.
+        const now = Date.now()
+        if (now - prunedAt > PRUNE_INTERVAL_MS) prune(now)
         for (const { report, message } of messages) {
           if (report !== undefined) forward(report, message)
         }
-        const now = Date.now()
-        if (now - prunedAt > PRUNE_INTERVAL_MS) prune(now)
       } catch (err) {
         // Deferred out of the server's guarded callback: an exception here
         // would otherwise go uncaught.

@@ -1955,6 +1955,120 @@ describe('aisreporter other vessels', () => {
     expect(decoded.filter((d: any) => d.aistype === 1)).to.have.length(1)
   })
 
+  it('keeps apart two sources reporting a target at the same timestamp', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    t.deliver(
+      message(
+        A,
+        VDM,
+        ts,
+        {
+          'navigation.position': { latitude: -22.31, longitude: 166.4 },
+          'navigation.speedOverGround': 2
+        },
+        'ttyUSB0.AI'
+      ),
+      node('227006760', 'A', ts)
+    )
+    const decoded = await t.sent(
+      (d) => d.filter((x: any) => x.aistype === 1).length >= 2
+    )
+    await t.done()
+    const speeds = decoded
+      .filter((d: any) => d.aistype === 1)
+      .map((d: any) => Math.round(d.sog * 10) / 10)
+    expect(speeds).to.deep.equal([9.7, 3.9])
+  })
+
+  it('sends static data again for a target heard after more than ten minutes', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    try {
+      const first = now()
+      t.deliver(
+        message(B, NMEA2000(129039), first),
+        node('503123456', 'B', first, { name: 'Moin' })
+      )
+      await t.sent((d) => d.some((x: any) => x.aistype === 24))
+      const offset = 11 * 60 * 1000
+      Date.now = () => realNow() + offset
+      const later = new Date(Date.now()).toISOString()
+      t.deliver(
+        message(B, NMEA2000(129039), later),
+        node('503123456', 'B', later, { name: 'Moin' })
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 24).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 24)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
+  it('sends a report once within two seconds, also after a different one', async () => {
+    const t = await harness()
+    const ts = (ms: number) => new Date(Date.now() + ms).toISOString()
+    const moored = { 'navigation.state': 'moored' }
+    const motoring = { 'navigation.state': 'motoring' }
+    t.deliver(
+      message(A, NMEA2000(129038), ts(0), moored),
+      node('227006760', 'A', ts(0))
+    )
+    t.deliver(
+      message(A, NMEA2000(129038), ts(1), motoring),
+      node('227006760', 'A', ts(1))
+    )
+    t.deliver(
+      message(A, NMEA2000(129038), ts(2), moored),
+      node('227006760', 'A', ts(2))
+    )
+    const decoded = await t.sent(
+      (d) => d.filter((x: any) => x.aistype === 1).length >= 2
+    )
+    await t.done()
+    expect(
+      decoded.filter((d: any) => d.aistype === 1).map((d: any) => d.navstatus)
+    ).to.deep.equal([5, 0])
+  })
+
+  it('sends static data for a target silent for ten minutes, whenever it was pruned', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    const at = (ms: number) => {
+      Date.now = () => realNow() + ms
+      return new Date(Date.now()).toISOString()
+    }
+    try {
+      const t0 = at(0)
+      t.deliver(
+        message(B, NMEA2000(129039), t0),
+        node('503123456', 'B', t0, { name: 'Moin' })
+      )
+      await t.sent((d) => d.some((x: any) => x.aistype === 24))
+      // Another target's report prunes just before B's record expires.
+      const t1 = at(9 * 60 * 1000 + 50 * 1000)
+      t.deliver(message(A, NMEA2000(129038), t1), node('227006760', 'A', t1))
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      // B heard again 20 s later: no prune runs before it.
+      const t2 = at(10 * 60 * 1000 + 10 * 1000)
+      t.deliver(
+        message(B, NMEA2000(129039), t2),
+        node('503123456', 'B', t2, { name: 'Moin' })
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 24).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 24)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
   it('sends a changed status at the same position', async () => {
     const t = await harness()
     const ts = now()
