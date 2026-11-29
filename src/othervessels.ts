@@ -36,9 +36,36 @@ export interface Target {
   latitude: number
   longitude: number
   report: Report
+  // The other values the report's message carried, by path: speed,
+  // course, heading, rate of turn and status, or an aid's flags.
+  message: Readonly<Record<string, unknown>>
   node: SkNode
   // Connection ids whose AIS data is never read.
   excluded: ReadonlySet<string>
+}
+
+// The paths whose values a position report's message also carries, which
+// the report goes out with: a vessel's motion and status, an aid to
+// navigation's flags.
+export const VESSEL_MESSAGE_PATHS = [
+  'navigation.speedOverGround',
+  'navigation.courseOverGroundTrue',
+  'navigation.headingTrue',
+  'navigation.rateOfTurn',
+  'navigation.state'
+]
+export const ATON_MESSAGE_PATHS = ['virtual', 'offPosition']
+
+// One message's values arrive one path at a time, all under the same
+// context, $source and timestamp, which make up its key.
+export function messageKey(
+  context: string,
+  update: { $source?: unknown; timestamp?: unknown }
+): string | undefined {
+  return typeof update.$source === 'string' &&
+    typeof update.timestamp === 'string'
+    ? `${context}|${update.$source}|${update.timestamp}`
+    : undefined
 }
 
 export type SkNode = { [key: string]: unknown }
@@ -199,6 +226,23 @@ function validPosition(
   return { latitude, longitude }
 }
 
+// Whether a delta update came in as an AIS position message over a
+// connection not excluded.
+export function isReceivedReport(
+  update: { source?: unknown; $source?: unknown },
+  excluded: ReadonlySet<string>
+): boolean {
+  const source = update.source as
+    { label?: unknown; pgn?: unknown; sentence?: unknown } | undefined
+  if (source === undefined || source === null) return false
+  if (!isAisMessage(source, AIS_POSITION_PGNS)) return false
+  if (typeof update.$source !== 'string') return false
+  return !(
+    (typeof source.label === 'string' && excluded.has(source.label)) ||
+    isExcluded(update.$source, excluded)
+  )
+}
+
 // The position report a delta update carries, when it came in as an AIS
 // message over a connection not excluded.
 export function positionReportOf(
@@ -207,18 +251,9 @@ export function positionReportOf(
   value: unknown,
   excluded: ReadonlySet<string>
 ): Report | undefined {
-  const source = update.source as
-    { label?: unknown; pgn?: unknown; sentence?: unknown } | undefined
-  if (source === undefined || source === null) return undefined
-  if (!isAisMessage(source, AIS_POSITION_PGNS)) return undefined
+  if (!isReceivedReport(update, excluded)) return undefined
   if (typeof update.$source !== 'string') return undefined
   if (typeof update.timestamp !== 'string') return undefined
-  if (
-    (typeof source.label === 'string' && excluded.has(source.label)) ||
-    isExcluded(update.$source, excluded)
-  ) {
-    return undefined
-  }
   const position = validPosition(value)
   if (position === undefined) return undefined
   return {
@@ -235,7 +270,8 @@ export function readTarget(
   node: unknown,
   kind: TargetKind | undefined,
   report: Report,
-  excluded: ReadonlySet<string> = new Set()
+  excluded: ReadonlySet<string> = new Set(),
+  message: Readonly<Record<string, unknown>> = {}
 ): Target | undefined {
   if (node === null || typeof node !== 'object') return undefined
   const mmsi = leaf(node, 'mmsi')
@@ -246,6 +282,7 @@ export function readTarget(
     latitude: report.latitude,
     longitude: report.longitude,
     report,
+    message,
     node: node as SkNode,
     excluded
   }
@@ -318,21 +355,12 @@ function entriesAt(
   ]
 }
 
-// A value from the message the report came in: the same source and the
-// same timestamp. A value the message did not carry, such as a heading
-// the target sent as not available, reads as not available, not as an
-// earlier message's.
+// A value the report's message carried. One it did not carry, such as a
+// heading the target sent as not available, reads as not available, not
+// as an earlier message's.
 function fromReport(target: Target, path: string): unknown {
-  const { source, timestamp } = target.report
-  for (const candidate of entriesAt(target.node, path)) {
-    if (
-      candidate.source === source &&
-      candidate.entry.timestamp === timestamp
-    ) {
-      return candidate.value
-    }
-  }
-  return undefined
+  const value = target.message[path]
+  return value === null ? undefined : value
 }
 
 // The newest value that came in as an AIS message over a connection not
@@ -380,7 +408,7 @@ function receivedStr(target: Target, path: string): string | undefined {
 function sogKn(target: Target): number {
   const sog = reportNum(target, 'navigation.speedOverGround')
   if (sog === undefined) return AIS_SOG_NOT_AVAILABLE_KN
-  return clamp(sog * 1.9438444924574, 0, AIS_SOG_MAX_KN)
+  return forEncoder(clamp(sog * 1.9438444924574, 0, AIS_SOG_MAX_KN), 10)
 }
 
 function normalizedDeg(rad: number): number {
@@ -389,14 +417,16 @@ function normalizedDeg(rad: number): number {
 
 function cogDeg(target: Target): number {
   const cog = reportNum(target, 'navigation.courseOverGroundTrue')
-  return cog === undefined ? AIS_COG_NOT_AVAILABLE_DEG : normalizedDeg(cog)
+  return cog === undefined
+    ? AIS_COG_NOT_AVAILABLE_DEG
+    : forEncoder(normalizedDeg(cog), 10, 3600)
 }
 
 function headingDeg(target: Target): number {
   const heading = reportNum(target, 'navigation.headingTrue')
   return heading === undefined
     ? AIS_HEADING_NOT_AVAILABLE
-    : normalizedDeg(heading)
+    : forEncoder(normalizedDeg(heading), 1, 360)
 }
 
 // AIS encodes rate of turn as 4.733 * sqrt(degrees per minute), signed.
@@ -417,13 +447,31 @@ function navStatus(target: Target): number {
     : (NAV_STATUS[state] ?? AIS_NAVSTATUS_DEFAULT)
 }
 
+// ggencoder truncates every field to its unit (parseInt, toward zero):
+// 9.7 kn that went through m/s as 9.6999 would go out as 9.6. Hand it the
+// nearest unit plus half a unit away from zero, so it lands on the
+// nearest one, and the same message decoded from NMEA 2000 and from NMEA
+// 0183 encodes the same. A unit count reaching `wrap` (a full turn)
+// starts again at zero.
+function forEncoder(value: number, unitsPerValue: number, wrap?: number) {
+  let units = Math.round(value * unitsPerValue)
+  if (wrap !== undefined && units >= wrap) units -= wrap
+  return (units + Math.sign(units) * 0.5) / unitsPerValue
+}
+
+// AIS gives a position in 1/10000 minute.
+const AIS_POSITION_UNITS_PER_DEG = 600000
+export function aisCoordinate(deg: number): number {
+  return forEncoder(deg, AIS_POSITION_UNITS_PER_DEG)
+}
+
 export function positionReport(target: Target): string[] {
   if (target.kind === 'ATON') return atonReport(target)
   const common = {
     repeat: 0,
     mmsi: target.mmsi,
-    lat: target.latitude,
-    lon: target.longitude,
+    lat: aisCoordinate(target.latitude),
+    lon: aisCoordinate(target.longitude),
     sog: sogKn(target),
     cog: cogDeg(target),
     hdg: headingDeg(target),
@@ -447,13 +495,13 @@ function atonReport(target: Target): string[] {
     aistype: 21,
     repeat: 0,
     mmsi: target.mmsi,
-    lat: target.latitude,
-    lon: target.longitude,
+    lat: aisCoordinate(target.latitude),
+    lon: aisCoordinate(target.longitude),
     accuracy: 0,
     aid_type: receivedNum(target, 'atonType.id') ?? 0,
     atonname: aisText(str(node, 'name')),
-    virtual_aid: leaf(node, 'virtual') === true ? 1 : 0,
-    off_position: leaf(node, 'offPosition') === true ? 1 : 0,
+    virtual_aid: fromReport(target, 'virtual') === true ? 1 : 0,
+    off_position: fromReport(target, 'offPosition') === true ? 1 : 0,
     raim: 0,
     assigned: 0,
     ...dimensions(target)

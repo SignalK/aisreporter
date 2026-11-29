@@ -23,6 +23,10 @@ types 18 and 24, aids to navigation as type 21. Each position report is
 passed on as it comes in, at the pace the target sends it; static data
 goes out with a target's first report and then at the static rate.
 
+If you already forward your receiver's AIS to the same aggregators,
+for example with `ais-forwarder`, switch one of them off (here: _Also
+report the other vessels_) so they do not get every report twice.
+
 Aggregators accept only data from your own receiver, so the plugin
 reports only targets whose position came in as an AIS message: NMEA
 2000 PGN 129038, 129039, 129040 or 129041, or an NMEA 0183 VDM

@@ -24,6 +24,10 @@ import type {
   ServerAPI
 } from '@signalk/server-api'
 import {
+  ATON_MESSAGE_PATHS,
+  VESSEL_MESSAGE_PATHS,
+  isReceivedReport,
+  messageKey,
   positionReport,
   positionReportOf,
   readTarget,
@@ -56,23 +60,12 @@ const STATIC_MAX_STALE_MS = 10 * 60 * 1000
 // hears now.
 const MAX_REPORT_AGE_MS = 3 * 60 * 1000
 // The same report heard twice within this time, as by two receivers on
-// the bus, goes out once.
+// the bus or one transponder over both NMEA 2000 and NMEA 0183, goes out
+// once: two reports that encode the same are the same.
 const DUPLICATE_WINDOW_MS = 2 * 1000
-// AIS gives positions in 1/10000 minute. The same message decoded from
-// NMEA 2000 and from NMEA 0183 can differ below that, so two reports are
-// compared at it.
-const AIS_POSITION_UNITS_PER_DEG = 600000
-function samePosition(
-  a: { latitude: number; longitude: number },
-  b: { latitude: number; longitude: number }
-): boolean {
-  return (
-    Math.round(a.latitude * AIS_POSITION_UNITS_PER_DEG) ===
-      Math.round(b.latitude * AIS_POSITION_UNITS_PER_DEG) &&
-    Math.round(a.longitude * AIS_POSITION_UNITS_PER_DEG) ===
-      Math.round(b.longitude * AIS_POSITION_UNITS_PER_DEG)
-  )
-}
+// How often the record of reported targets is pruned, apart from the
+// static timer, which may run seldom.
+const PRUNE_INTERVAL_MS = 60 * 1000
 // setInterval takes at most a signed 32-bit delay in milliseconds; Node
 // runs a longer one after 1 ms.
 const MAX_TIMER_SECONDS = Math.floor(2147483647 / 1000)
@@ -200,7 +193,7 @@ const createPlugin = function (app: ServerAPI) {
   // and only recently reported targets get static reports.
   const otherSent = new Map<
     string,
-    { report: Report; kind: TargetKind; at: number }
+    { report: Report; kind: TargetKind; nmea: string; at: number }
   >()
 
   const plugin: Plugin & { started: boolean } = {
@@ -482,6 +475,9 @@ const createPlugin = function (app: ServerAPI) {
   }
 
   function startOtherVessels(ownMmsi: string, cfg: Record<string, any>) {
+    const endpoints: Endpoint[] = cfg.endpoints
+    // Nowhere to send to: nothing to subscribe to or to count as reported.
+    if (endpoints.length === 0) return
     const staticRateSec = sanitizeRateSeconds(
       cfg.othervesselsstaticupdaterate,
       360
@@ -493,9 +489,9 @@ const createPlugin = function (app: ServerAPI) {
           )
         : []
     )
-    const endpoints: Endpoint[] = cfg.endpoints
     const selfContext = 'vessels.' + app.selfId
     const run = otherRun
+    let prunedAt = Date.now()
 
     const send = (messages: string[]) => {
       for (const nmea of messages) {
@@ -508,18 +504,17 @@ const createPlugin = function (app: ServerAPI) {
     const kindOf = (context: string): TargetKind | undefined =>
       context.startsWith('atons.') ? 'ATON' : undefined
 
-    const forward = (report: Report) => {
-      if (run !== otherRun) return
-      try {
-        forwardReport(report)
-      } catch (err) {
-        // Deferred out of the server's guarded callback: an exception here
-        // would otherwise go uncaught.
-        error(`other vessels: ${String(err)}`)
+    const prune = (now: number) => {
+      for (const [mmsi, sent] of otherSent) {
+        if (now - sent.at > STATIC_MAX_STALE_MS) otherSent.delete(mmsi)
       }
+      prunedAt = now
     }
 
-    const forwardReport = (report: Report) => {
+    const forward = (
+      report: Report,
+      message: Readonly<Record<string, unknown>>
+    ) => {
       const now = Date.now()
       const age = now - Date.parse(report.timestamp)
       if (!(age <= MAX_REPORT_AGE_MS)) return
@@ -527,50 +522,90 @@ const createPlugin = function (app: ServerAPI) {
         app.getPath(report.context),
         kindOf(report.context),
         report,
-        excluded
+        excluded,
+        message
       )
       if (target === undefined || target.mmsi === ownMmsi) return
+      const sentences = positionReport(target)
+      const nmea = sentences.join('\n')
       const last = otherSent.get(target.mmsi)
       if (
         last !== undefined &&
-        samePosition(last.report, report) &&
+        last.nmea === nmea &&
         now - last.at < DUPLICATE_WINDOW_MS
       ) {
         return
       }
-      send(positionReport(target))
-      otherSent.set(target.mmsi, { report, kind: target.kind, at: now })
+      send(sentences)
+      otherSent.set(target.mmsi, { report, kind: target.kind, nmea, at: now })
       if (last === undefined) send(staticReport(target))
     }
 
-    // Each position report goes out as it comes in. The server notifies
-    // before it stores the delta in the data model, so the report waits
-    // for that: the speed, course and heading of the same message are
-    // then in the model to read.
+    // A message's values reach the subscription one path at a time, all
+    // within one turn of the event loop, before the server stores them:
+    // collect them by message, then send each position report with the
+    // other values its own message carried.
+    const pending = new Map<
+      string,
+      { report?: Report; message: Record<string, unknown> }
+    >()
+    let flushScheduled = false
+    const flush = () => {
+      flushScheduled = false
+      const messages = [...pending.values()]
+      pending.clear()
+      if (run !== otherRun) return
+      try {
+        for (const { report, message } of messages) {
+          if (report !== undefined) forward(report, message)
+        }
+        const now = Date.now()
+        if (now - prunedAt > PRUNE_INTERVAL_MS) prune(now)
+      } catch (err) {
+        // Deferred out of the server's guarded callback: an exception here
+        // would otherwise go uncaught.
+        error(`other vessels: ${String(err)}`)
+      }
+    }
     const onDelta = (delta: Delta) => {
       const context = delta.context
       if (typeof context !== 'string' || context === selfContext) return
       for (const update of delta.updates ?? []) {
         if (!('values' in update)) continue
+        if (!isReceivedReport(update, excluded)) continue
+        const key = messageKey(context, update)
+        if (key === undefined) continue
         for (const pathValue of update.values) {
-          if (pathValue.path !== 'navigation.position') continue
-          const report = positionReportOf(
-            context,
-            update,
-            pathValue.value,
-            excluded
-          )
-          if (report !== undefined) setImmediate(() => forward(report))
+          const entry = pending.get(key) ?? { message: {} }
+          if (pathValue.path === 'navigation.position') {
+            entry.report = positionReportOf(
+              context,
+              update,
+              pathValue.value,
+              excluded
+            )
+          } else {
+            entry.message[pathValue.path] = pathValue.value
+          }
+          pending.set(key, entry)
         }
       }
+      if (!flushScheduled && pending.size > 0) {
+        flushScheduled = true
+        setImmediate(flush)
+      }
     }
-    for (const context of ['vessels.*', 'atons.*']) {
+    for (const [context, paths] of [
+      ['vessels.*', VESSEL_MESSAGE_PATHS],
+      ['atons.*', ATON_MESSAGE_PATHS]
+    ] as const) {
       app.subscriptionmanager.subscribe(
         {
           context: context as Context,
-          subscribe: [
-            { path: 'navigation.position' as Path, policy: 'instant' }
-          ],
+          subscribe: ['navigation.position', ...paths].map((path) => ({
+            path: path as Path,
+            policy: 'instant' as const
+          })),
           // Every receiver's report, not only the preferred source's.
           sourcePolicy: 'all'
         },
@@ -584,11 +619,8 @@ const createPlugin = function (app: ServerAPI) {
     // for the own vessel.
     otherStaticTimer = setInterval(() => {
       const now = Date.now()
+      prune(now)
       for (const [mmsi, sent] of otherSent) {
-        if (now - sent.at > STATIC_MAX_STALE_MS) {
-          otherSent.delete(mmsi)
-          continue
-        }
         const target = readTarget(
           app.getPath(sent.report.context),
           sent.kind === 'ATON' ? 'ATON' : undefined,

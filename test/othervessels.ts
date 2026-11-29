@@ -1,5 +1,8 @@
 import { expect } from 'chai'
 import {
+  ATON_MESSAGE_PATHS,
+  VESSEL_MESSAGE_PATHS,
+  aisCoordinate,
   fromConnection,
   fragment,
   positionReport,
@@ -61,8 +64,30 @@ function reportOf(node: any): Report {
   }
 }
 
+// The values the report's message carried, as the server delivers them
+// with the position: the leaves with its source and timestamp.
+function messageOf(node: any): Record<string, unknown> {
+  const { source, timestamp } = reportOf(node)
+  const message: Record<string, unknown> = {}
+  for (const path of [...VESSEL_MESSAGE_PATHS, ...ATON_MESSAGE_PATHS]) {
+    const leaf = path
+      .split('.')
+      .reduce((n: any, key) => (n === undefined ? n : n[key]), node)
+    if (leaf?.$source === source && leaf?.timestamp === timestamp) {
+      message[path] = leaf.value
+    }
+  }
+  return message
+}
+
 function targetOf(node: any, kind?: TargetKind, excluded: string[] = []) {
-  return readTarget(node, kind, reportOf(node), new Set(excluded))
+  return readTarget(
+    node,
+    kind,
+    reportOf(node),
+    new Set(excluded),
+    messageOf(node)
+  )
 }
 
 function classA() {
@@ -223,30 +248,51 @@ describe('other vessels: reading targets', () => {
     expect(targetOf(classA(), 'ATON')).to.equal(undefined)
   })
 
-  it("reads speed, course and status only from the report's own message", () => {
+  it("encodes speed, course and status only from the report's own message", () => {
     const vessel = classA() as any
-    // signalk-p2p also sets the speed of vessels the receiver hears.
-    vessel.navigation.speedOverGround = {
-      value: 10,
-      $source: 'signalk-p2p.XX',
-      timestamp: NOW,
-      values: {
-        'signalk-p2p.XX': { value: 10, timestamp: NOW },
-        'n2k.43': { value: 5, pgn: 129038, timestamp: NOW }
-      }
-    }
-    vessel.navigation.courseOverGroundTrue.$source = 'signalk-p2p.XX'
-    // The report carried no heading, rate of turn or status: the values
-    // in the model are an earlier message's.
-    for (const path of ['headingTrue', 'rateOfTurn', 'state']) {
-      vessel.navigation[path].timestamp = EARLIER
-    }
-    const decoded = decode(positionReport(targetOf(vessel)!))
+    // The message carried speed only; the model's course, heading, rate
+    // of turn and status are an earlier message's or another source's.
+    const target = readTarget(vessel, undefined, reportOf(vessel), NONE, {
+      'navigation.speedOverGround': 5
+    })!
+    const decoded = decode(positionReport(target))
     expect(decoded.sog).to.be.closeTo(9.7, 0.1)
     expect(decoded.cog).to.equal(360)
     expect(decoded.hdg).to.equal(511)
     expect(decoded.rot).to.equal(-128)
     expect(decoded.navstatus).to.equal(15)
+  })
+
+  it('rounds every field to the nearest AIS unit, as ggencoder would truncate', () => {
+    const vessel = classA() as any
+    const knots = (kn: number) => kn / 1.9438444924574
+    const encode = (message: Record<string, unknown>, latitude = -22.25) =>
+      decode(
+        positionReport(
+          readTarget(
+            vessel,
+            undefined,
+            { ...reportOf(vessel), latitude },
+            NONE,
+            message
+          )!
+        )
+      )
+    // 9.7 kn that went through m/s, a hair below.
+    expect(
+      encode({ 'navigation.speedOverGround': knots(9.7) - 1e-9 }).sog
+    ).to.equal(9.7)
+    // Course and heading a hair below a full turn are 0, not "not available".
+    const nearlyNorth = 2 * Math.PI - 1e-6
+    const north = encode({
+      'navigation.courseOverGroundTrue': nearlyNorth,
+      'navigation.headingTrue': nearlyNorth
+    })
+    expect([north.cog, north.hdg]).to.deep.equal([0, 0])
+    expect(encode({}, 48.3816333).lat).to.equal(
+      encode({}, 48.38163333333333).lat
+    )
+    expect(aisCoordinate(-22.25) * 600000).to.be.closeTo(-13350000.5, 1e-6)
   })
 
   it('reads static data only from AIS messages of connections not excluded', () => {
@@ -345,6 +391,8 @@ describe('other vessels: encoding', () => {
         name: 'Amedee',
         atonType: { value: { id: 3, name: 'Fixed light' } },
         sensors: { ais: { class: { value: 'ATON' } } },
+        virtual: { value: true },
+        offPosition: { value: false },
         navigation: {
           position: { value: { latitude: -22.48, longitude: 166.47 } }
         }
@@ -358,6 +406,9 @@ describe('other vessels: encoding', () => {
     const decoded = decode(sentences)
     expect(decoded.aistype).to.equal(21)
     expect(decoded.mmsi).to.equal('992271234')
+    expect([decoded.aidtype, decoded.virtual, decoded.offpos]).to.deep.equal([
+      3, 1, 0
+    ])
     expect(decoded.lat).to.be.closeTo(-22.48, 1e-4)
     // 272 bits: what the type requires; gpsd rejects a shorter one.
     const fields = sentences[0]!.split('*')[0]!.split(',')
