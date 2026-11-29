@@ -45,6 +45,7 @@ function classA() {
       position: {
         value: { latitude: -22.25, longitude: 166.45 },
         $source: 'n2k.43',
+        pgn: 129038,
         timestamp: NOW
       },
       speedOverGround: { value: 5 },
@@ -83,6 +84,67 @@ describe('other vessels: reading targets', () => {
     const noPosition = classA() as any
     noPosition.navigation.position.value = null
     expect(readTarget(noPosition, undefined)).to.equal(undefined)
+  })
+
+  it('reads only a position that came in as an AIS message', () => {
+    for (const [pgn, sentence] of [
+      [129039, undefined],
+      [129040, undefined],
+      [undefined, 'VDM']
+    ] as const) {
+      const vessel = classA() as any
+      vessel.navigation.position.pgn = pgn
+      vessel.navigation.position.sentence = sentence
+      expect(readTarget(vessel, undefined)).to.not.equal(undefined)
+    }
+    for (const [pgn, sentence] of [
+      [undefined, undefined],
+      [129025, undefined],
+      [undefined, 'VDO'],
+      [undefined, 'RMC']
+    ] as const) {
+      const vessel = classA() as any
+      vessel.navigation.position.pgn = pgn
+      vessel.navigation.position.sentence = sentence
+      expect(readTarget(vessel, undefined)).to.equal(undefined)
+    }
+  })
+
+  it('skips a target a plugin brought from the internet', () => {
+    const vessel = classA() as any
+    vessel.navigation.position = {
+      value: { latitude: -22.25, longitude: 166.45 },
+      $source: 'signalk-p2p.XX',
+      timestamp: NOW
+    }
+    expect(readTarget(vessel, undefined)).to.equal(undefined)
+  })
+
+  it('keeps the position the receiver heard when a plugin set a newer one', () => {
+    const vessel = classA() as any
+    const heard = '2026-11-29T05:59:30.000Z'
+    vessel.navigation.position = {
+      value: { latitude: -22.4, longitude: 166.6 },
+      $source: 'signalk-p2p.XX',
+      timestamp: NOW,
+      values: {
+        'signalk-p2p.XX': {
+          value: { latitude: -22.4, longitude: 166.6 },
+          timestamp: NOW
+        },
+        'n2k.43': {
+          value: { latitude: -22.25, longitude: 166.45 },
+          pgn: 129038,
+          timestamp: heard
+        }
+      }
+    }
+    expect(readTarget(vessel, undefined)).to.include({
+      latitude: -22.25,
+      longitude: 166.45,
+      source: 'n2k.43',
+      timestamp: Date.parse(heard)
+    })
   })
 
   it('matches a $source to its connection id, dots in the id included', () => {
@@ -164,6 +226,7 @@ describe('other vessels: encoding', () => {
       navigation: {
         position: {
           value: { latitude: -22.48, longitude: 166.47 },
+          sentence: 'VDM',
           timestamp: NOW
         }
       }

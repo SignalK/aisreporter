@@ -25,7 +25,7 @@ describe('aisreporter plugin factory', () => {
       'lastpositionupdaterate',
       'lastpositionupdate',
       'othervessels',
-      'othervesselssources',
+      'othervesselsexcludedsources',
       'othervesselsupdaterate',
       'othervesselsstaticupdaterate',
       'othervesselsmaxage'

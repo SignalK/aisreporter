@@ -17,10 +17,15 @@ If your boat has an AIS receiver, the plugin also reports the vessels
 and aids to navigation it receives, encoded from the Signal K data
 model the same way: class A as types 1 and 5, class B as types 18 and
 24, aids to navigation as type 21. It sends a target only while it is
-heard and only when its position changed. Aggregators accept only
-data from your own receiver, so if a connection brings AIS from the
-internet, list your own receiver's connections under _Only report
-other vessels from these connections_, or switch the feature off.
+heard and only when its position changed.
+
+Aggregators accept only data from your own receiver, so the plugin
+reports only targets whose position came in as an AIS message: NMEA
+2000 PGN 129038, 129039, 129040 or 129041, or an NMEA 0183 VDM
+sentence. Targets that a plugin adds, such as the vessels
+`signalk-p2p` brings from the internet, are left out without any
+setting. Only if a connection itself brings AIS from the internet, list
+it under _Never report other vessels from these connections_.
 
 ## Installation
 
@@ -60,7 +65,7 @@ with Node `>=22`.
 | `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked). |
 | `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                            |
 | `othervessels`                 | `true`  | Also report the other vessels and aids to navigation in the Signal K data model.                       |
-| `othervesselssources`          | `[]`    | Connection ids whose targets are reported (the part of `$source` before the first dot); empty: all.    |
+| `othervesselsexcludedsources`  | `[]`    | Connection ids (the part of `$source` before the first dot) whose targets are never reported.          |
 | `othervesselsupdaterate`       | `30` s  | Position report interval for other vessels; a target is re-sent only when it moved.                    |
 | `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                              |
 | `othervesselsmaxage`           | `180` s | A target whose position is older than this is not reported.                                            |

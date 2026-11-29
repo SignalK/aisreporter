@@ -397,10 +397,10 @@ const createPlugin = function (app: ServerAPI) {
             'Also report the other vessels and aids to navigation received by your own AIS',
           default: true
         },
-        othervesselssources: {
+        othervesselsexcludedsources: {
           type: 'array',
           title:
-            'Only report other vessels from these connections (empty: all). Aggregators accept only data from your own receiver: leave out any connection that brings AIS from the internet.',
+            'Never report other vessels from these connections. Only targets received as AIS messages are reported, never those a plugin adds; list a connection here only if it brings AIS from the internet.',
           items: { type: 'string', title: 'Connection id' },
           default: []
         },
@@ -432,8 +432,10 @@ const createPlugin = function (app: ServerAPI) {
       360
     )
     const maxAgeMs = sanitizeRateSeconds(cfg.othervesselsmaxage, 180) * 1000
-    const sources: string[] = Array.isArray(cfg.othervesselssources)
-      ? cfg.othervesselssources.filter(
+    const excludedSources: string[] = Array.isArray(
+      cfg.othervesselsexcludedsources
+    )
+      ? cfg.othervesselsexcludedsources.filter(
           (s: unknown): s is string => typeof s === 'string' && s !== ''
         )
       : []
@@ -461,8 +463,7 @@ const createPlugin = function (app: ServerAPI) {
             target.mmsi === ownMmsi ||
             target.timestamp === undefined ||
             now - target.timestamp > maxAgeMs ||
-            (sources.length > 0 &&
-              !sources.some((id) => fromConnection(target.source, id)))
+            excludedSources.some((id) => fromConnection(target.source, id))
           ) {
             continue
           }

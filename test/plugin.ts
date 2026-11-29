@@ -1723,7 +1723,8 @@ describe('aisreporter other vessels', () => {
     mmsi: string,
     aisClass: string,
     $source: string,
-    timestamp = new Date().toISOString()
+    timestamp = new Date().toISOString(),
+    pgn: number | null = aisClass === 'A' ? 129038 : 129039
   ) => ({
     mmsi,
     sensors: { ais: { class: { value: aisClass } } },
@@ -1731,7 +1732,8 @@ describe('aisreporter other vessels', () => {
       position: {
         value: { latitude: -22.3, longitude: 166.4 },
         $source,
-        timestamp
+        timestamp,
+        ...(pgn === null ? {} : { pgn })
       }
     }
   })
@@ -1784,13 +1786,31 @@ describe('aisreporter other vessels', () => {
     expect(sent).to.deep.equal([])
   })
 
-  it('reports only the connections listed', async () => {
+  it('leaves out, without any setting, a vessel a plugin brought from the internet', async () => {
+    const sent = await run({
+      'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43'),
+      'urn:mrn:imo:mmsi:319280500': otherVessel(
+        '319280500',
+        'B',
+        'signalk-p2p.XX',
+        undefined,
+        null
+      )
+    })
+    expect(sent).to.deep.equal(['1:227006760'])
+  })
+
+  it('never reports the connections excluded', async () => {
     const sent = await run(
       {
         'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43'),
-        'urn:mrn:imo:mmsi:503123456': otherVessel('503123456', 'B', 'aishub')
+        'urn:mrn:imo:mmsi:503123456': otherVessel(
+          '503123456',
+          'B',
+          'aisfeed.AI'
+        )
       },
-      { othervesselssources: ['n2k'] }
+      { othervesselsexcludedsources: ['aisfeed'] }
     )
     expect(sent).to.deep.equal(['1:227006760'])
   })

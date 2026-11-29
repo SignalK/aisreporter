@@ -79,6 +79,16 @@ const NAV_STATUS: Readonly<Record<string, number>> = {
 
 const MMSI_PATTERN = /^\d{9}$/
 
+// The NMEA 2000 PGNs that carry another station's position as heard over
+// the air: the class A, class B and class B extended position reports and
+// the aid to navigation report.
+const AIS_POSITION_PGNS: ReadonlySet<number> = new Set([
+  129038, 129039, 129040, 129041
+])
+// The NMEA 0183 sentence of an AIS message heard from another station; VDO
+// is the own vessel's.
+const AIS_RECEIVED_SENTENCE = 'VDM'
+
 // See NULL_ISLAND_EPSILON_DEG in index.ts: (0, 0) is a GPS without fix.
 const NULL_ISLAND_EPSILON_DEG = 1e-6
 
@@ -129,6 +139,58 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
+// Whether a data model value came in as an AIS message: one the own
+// receiver heard. Signal K records the PGN or sentence each value came
+// from; a value that a plugin set has neither, so the AIS targets that a
+// plugin brings from the internet (signalk-p2p, an AIS sharing service)
+// are never passed on as received.
+function receivedOverAis(entry: SkNode): boolean {
+  return (
+    (typeof entry.pgn === 'number' && AIS_POSITION_PGNS.has(entry.pgn)) ||
+    entry.sentence === AIS_RECEIVED_SENTENCE
+  )
+}
+
+interface ReceivedPosition {
+  value: unknown
+  source: string | undefined
+  timestamp: number | undefined
+}
+
+// The newest position the own receiver heard. The leaf holds the latest
+// value of any source, and `values` each source's own when more than one
+// sets the position, so a target that a plugin also reports keeps the
+// position the receiver heard.
+function receivedPosition(position: unknown): ReceivedPosition | undefined {
+  if (position === null || typeof position !== 'object') return undefined
+  const latest = position as SkNode
+  const candidates: Array<[string | undefined, SkNode]> = [
+    [typeof latest.$source === 'string' ? latest.$source : undefined, latest]
+  ]
+  const values = latest.values
+  if (values !== null && typeof values === 'object') {
+    for (const [source, entry] of Object.entries(values)) {
+      if (entry !== null && typeof entry === 'object') {
+        candidates.push([source, entry as SkNode])
+      }
+    }
+  }
+  let newest: ReceivedPosition | undefined
+  for (const [source, entry] of candidates) {
+    if (!receivedOverAis(entry)) continue
+    const parsed =
+      typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN
+    const timestamp = Number.isNaN(parsed) ? undefined : parsed
+    if (
+      newest === undefined ||
+      (timestamp ?? -Infinity) > (newest.timestamp ?? -Infinity)
+    ) {
+      newest = { value: entry.value, source, timestamp }
+    }
+  }
+  return newest
+}
+
 export function readTarget(
   node: unknown,
   kind: TargetKind | undefined
@@ -139,10 +201,12 @@ export function readTarget(
   const resolvedKind = kind ?? vesselKind(node)
   if (resolvedKind === undefined) return undefined
   const navigation = (node as SkNode).navigation as SkNode | undefined
-  const position = navigation?.position as SkNode | undefined
-  const value = leaf(node, 'navigation.position') as
-    { latitude?: unknown; longitude?: unknown } | undefined
+  const received = receivedPosition(navigation?.position)
+  if (received === undefined) return undefined
+  const value = received.value as
+    { latitude?: unknown; longitude?: unknown } | null | undefined
   if (
+    value === null ||
     value === undefined ||
     typeof value.latitude !== 'number' ||
     typeof value.longitude !== 'number' ||
@@ -155,18 +219,13 @@ export function readTarget(
   ) {
     return undefined
   }
-  const timestamp =
-    typeof position?.timestamp === 'string'
-      ? Date.parse(position.timestamp)
-      : NaN
   return {
     mmsi,
     kind: resolvedKind,
     latitude: value.latitude,
     longitude: value.longitude,
-    timestamp: Number.isNaN(timestamp) ? undefined : timestamp,
-    source:
-      typeof position?.$source === 'string' ? position.$source : undefined,
+    timestamp: received.timestamp,
+    source: received.source,
     node: node as SkNode
   }
 }
