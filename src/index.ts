@@ -439,6 +439,8 @@ const createPlugin = function (app: ServerAPI) {
           (s: unknown): s is string => typeof s === 'string' && s !== ''
         )
       : []
+    const excluded = (source: string) =>
+      excludedSources.some((id) => fromConnection(source, id))
     const endpoints: Endpoint[] = cfg.endpoints
 
     const send = (messages: string[]) => {
@@ -457,13 +459,12 @@ const createPlugin = function (app: ServerAPI) {
         if (tree === null || typeof tree !== 'object') return
         for (const [context, node] of Object.entries(tree)) {
           if (context === app.selfId) continue
-          const target = readTarget(node, aton ? 'ATON' : undefined)
+          const target = readTarget(node, aton ? 'ATON' : undefined, excluded)
           if (
             target === undefined ||
             target.mmsi === ownMmsi ||
             target.timestamp === undefined ||
-            now - target.timestamp > maxAgeMs ||
-            excludedSources.some((id) => fromConnection(target.source, id))
+            now - target.timestamp > maxAgeMs
           ) {
             continue
           }

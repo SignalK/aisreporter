@@ -17,7 +17,9 @@ If your boat has an AIS receiver, the plugin also reports the vessels
 and aids to navigation it receives, encoded from the Signal K data
 model the same way: class A as types 1 and 5, class B as types 18 and
 24, aids to navigation as type 21. It sends a target only while it is
-heard and only when its position changed.
+heard: when its position changed, and a target that does not move,
+such as a vessel at anchor or an aid to navigation, again every three
+minutes as long as new reports of it come in.
 
 Aggregators accept only data from your own receiver, so the plugin
 reports only targets whose position came in as an AIS message: NMEA
@@ -57,18 +59,18 @@ with Node `>=22`.
 
 ### Options
 
-| Key                            | Default | Meaning                                                                                                |
-| ------------------------------ | ------- | ------------------------------------------------------------------------------------------------------ |
-| `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                          |
-| `updaterate`                   | `60` s  | Position report interval (debounced).                                                                  |
-| `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                              |
-| `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked). |
-| `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                            |
-| `othervessels`                 | `true`  | Also report the other vessels and aids to navigation in the Signal K data model.                       |
-| `othervesselsexcludedsources`  | `[]`    | Connection ids (the part of `$source` before the first dot) whose targets are never reported.          |
-| `othervesselsupdaterate`       | `30` s  | Position report interval for other vessels; a target is re-sent only when it moved.                    |
-| `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                              |
-| `othervesselsmaxage`           | `180` s | A target whose position is older than this is not reported.                                            |
+| Key                            | Default | Meaning                                                                                                               |
+| ------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------- |
+| `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                                         |
+| `updaterate`                   | `60` s  | Position report interval (debounced).                                                                                 |
+| `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                                             |
+| `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked).                |
+| `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                                           |
+| `othervessels`                 | `true`  | Also report the other vessels and aids to navigation in the Signal K data model.                                      |
+| `othervesselsexcludedsources`  | `[]`    | Connection ids (the part of `$source` before the first dot) whose targets are never reported.                         |
+| `othervesselsupdaterate`       | `30` s  | Position report interval for other vessels; a target that has not moved is re-sent every 3 minutes while it is heard. |
+| `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                                             |
+| `othervesselsmaxage`           | `180` s | A target whose position is older than this is not reported.                                                           |
 
 The static info written into AIS messages is read from these Signal K
 paths, in addition to the vessel MMSI and name:

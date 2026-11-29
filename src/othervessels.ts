@@ -157,27 +157,36 @@ interface ReceivedPosition {
   timestamp: number | undefined
 }
 
-// The newest position the own receiver heard. The leaf holds the latest
-// value of any source, and `values` each source's own when more than one
-// sets the position, so a target that a plugin also reports keeps the
-// position the receiver heard.
-function receivedPosition(position: unknown): ReceivedPosition | undefined {
+// The newest position the own receiver heard, from a source not excluded.
+// Once a second source sets the position, `values` holds each source's
+// own value and message, and only those are read: the leaf then holds
+// the latest value of any source, but keeps the PGN or sentence of an
+// earlier one when the latest came without either, so a plugin's position
+// would pass as received.
+function receivedPosition(
+  position: unknown,
+  excluded: (source: string) => boolean
+): ReceivedPosition | undefined {
   if (position === null || typeof position !== 'object') return undefined
   const latest = position as SkNode
-  const candidates: Array<[string | undefined, SkNode]> = [
-    [typeof latest.$source === 'string' ? latest.$source : undefined, latest]
-  ]
   const values = latest.values
+  const candidates: Array<[string | undefined, SkNode]> = []
   if (values !== null && typeof values === 'object') {
     for (const [source, entry] of Object.entries(values)) {
       if (entry !== null && typeof entry === 'object') {
         candidates.push([source, entry as SkNode])
       }
     }
+  } else {
+    candidates.push([
+      typeof latest.$source === 'string' ? latest.$source : undefined,
+      latest
+    ])
   }
   let newest: ReceivedPosition | undefined
   for (const [source, entry] of candidates) {
     if (!receivedOverAis(entry)) continue
+    if (source !== undefined && excluded(source)) continue
     const parsed =
       typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN
     const timestamp = Number.isNaN(parsed) ? undefined : parsed
@@ -191,9 +200,12 @@ function receivedPosition(position: unknown): ReceivedPosition | undefined {
   return newest
 }
 
+// A target is read with the position its newest permitted report gave;
+// `excluded` names the $source values never to take it from.
 export function readTarget(
   node: unknown,
-  kind: TargetKind | undefined
+  kind: TargetKind | undefined,
+  excluded: (source: string) => boolean = () => false
 ): Target | undefined {
   if (node === null || typeof node !== 'object') return undefined
   const mmsi = leaf(node, 'mmsi')
@@ -201,7 +213,7 @@ export function readTarget(
   const resolvedKind = kind ?? vesselKind(node)
   if (resolvedKind === undefined) return undefined
   const navigation = (node as SkNode).navigation as SkNode | undefined
-  const received = receivedPosition(navigation?.position)
+  const received = receivedPosition(navigation?.position, excluded)
   if (received === undefined) return undefined
   const value = received.value as
     { latitude?: unknown; longitude?: unknown } | null | undefined

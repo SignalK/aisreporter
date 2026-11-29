@@ -123,10 +123,13 @@ describe('other vessels: reading targets', () => {
   it('keeps the position the receiver heard when a plugin set a newer one', () => {
     const vessel = classA() as any
     const heard = '2026-11-29T05:59:30.000Z'
+    // The leaf keeps the earlier source's PGN when the plugin's update
+    // carries none, as Signal K stores it.
     vessel.navigation.position = {
       value: { latitude: -22.4, longitude: 166.6 },
       $source: 'signalk-p2p.XX',
       timestamp: NOW,
+      pgn: 129038,
       values: {
         'signalk-p2p.XX': {
           value: { latitude: -22.4, longitude: 166.6 },
@@ -145,6 +148,38 @@ describe('other vessels: reading targets', () => {
       source: 'n2k.43',
       timestamp: Date.parse(heard)
     })
+  })
+
+  it('takes the newest position from a source not excluded', () => {
+    const vessel = classA() as any
+    const heard = '2026-11-29T05:59:30.000Z'
+    vessel.navigation.position = {
+      value: { latitude: -22.4, longitude: 166.6 },
+      $source: 'aisfeed.AI',
+      timestamp: NOW,
+      sentence: 'VDM',
+      values: {
+        'aisfeed.AI': {
+          value: { latitude: -22.4, longitude: 166.6 },
+          sentence: 'VDM',
+          timestamp: NOW
+        },
+        'n2k.43': {
+          value: { latitude: -22.25, longitude: 166.45 },
+          pgn: 129038,
+          timestamp: heard
+        }
+      }
+    }
+    const excludeFeed = (source: string) => fromConnection(source, 'aisfeed')
+    expect(readTarget(vessel, undefined, excludeFeed)).to.include({
+      latitude: -22.25,
+      source: 'n2k.43',
+      timestamp: Date.parse(heard)
+    })
+    expect(readTarget(vessel, undefined)).to.include({ source: 'aisfeed.AI' })
+    const all = () => true
+    expect(readTarget(vessel, undefined, all)).to.equal(undefined)
   })
 
   it('matches a $source to its connection id, dots in the id included', () => {
