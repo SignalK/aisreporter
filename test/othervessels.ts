@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import {
-  connectionOf,
+  fromConnection,
   fragment,
   positionReport,
   readTarget,
@@ -85,10 +85,24 @@ describe('other vessels: reading targets', () => {
     expect(readTarget(noPosition, undefined)).to.equal(undefined)
   })
 
-  it('takes the connection id from a $source', () => {
-    expect(connectionOf('n2k.43')).to.equal('n2k')
-    expect(connectionOf('aishub')).to.equal('aishub')
-    expect(connectionOf(undefined)).to.equal(undefined)
+  it('matches a $source to its connection id, dots in the id included', () => {
+    expect(fromConnection('n2k.43', 'n2k')).to.equal(true)
+    expect(fromConnection('aishub', 'aishub')).to.equal(true)
+    expect(fromConnection('my.n2k.43', 'my.n2k')).to.equal(true)
+    expect(fromConnection('n2k2.43', 'n2k')).to.equal(false)
+    expect(fromConnection(undefined, 'n2k')).to.equal(false)
+  })
+
+  it('skips a position at (0, 0) or outside the globe', () => {
+    for (const value of [
+      { latitude: 0, longitude: 0 },
+      { latitude: 91, longitude: 10 },
+      { latitude: 10, longitude: 181 }
+    ]) {
+      const vessel = classA() as any
+      vessel.navigation.position.value = value
+      expect(readTarget(vessel, undefined)).to.equal(undefined)
+    }
   })
 })
 
@@ -160,7 +174,31 @@ describe('other vessels: encoding', () => {
     const decoded = decode(sentences)
     expect(decoded.aistype).to.equal(21)
     expect(decoded.mmsi).to.equal('992271234')
+    expect(decoded.lat).to.be.closeTo(-22.48, 1e-4)
+    // 272 bits: what the type requires; gpsd rejects a shorter one.
+    const fields = sentences[0]!.split('*')[0]!.split(',')
+    expect(fields[5]!.length * 6 - Number(fields[6])).to.equal(272)
     expect(staticReport(target)).to.deep.equal([])
+  })
+
+  it('caps speed, draught and dimensions at the largest value their fields hold', () => {
+    const vessel = classA() as any
+    vessel.navigation.speedOverGround.value = 200
+    vessel.design.draft.value.current = 30
+    vessel.design.length.value.overall = 600
+    vessel.design.beam.value = 200
+    vessel.sensors.ais.fromBow.value = 20
+    vessel.sensors.ais.fromCenter.value = 0
+    const target = readTarget(vessel, undefined)!
+    expect(decode(positionReport(target)).sog).to.equal(102.2)
+    const statics = decode(staticReport(target))
+    expect(statics.draught).to.equal(25.5)
+    expect([
+      statics.dimA,
+      statics.dimB,
+      statics.dimC,
+      statics.dimD
+    ]).to.deep.equal([20, 511, 63, 63])
   })
 
   it('sends "no rate of turn" when the model has none, and caps a fast turn', () => {

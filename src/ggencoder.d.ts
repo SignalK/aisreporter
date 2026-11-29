@@ -30,6 +30,8 @@ declare module 'ggencoder' {
     atonname?: string | undefined
     virtual_aid?: number
     off_position?: number
+    raim?: number
+    assigned?: number
   }
 
   export class AisEncode {

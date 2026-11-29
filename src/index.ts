@@ -17,7 +17,7 @@ import { AisEncode } from 'ggencoder'
 import * as dgram from 'dgram'
 import type { Plugin, Position, ServerAPI } from '@signalk/server-api'
 import {
-  connectionOf,
+  fromConnection,
   positionReport,
   readTarget,
   staticReport,
@@ -42,6 +42,10 @@ function isNullIsland(position: Position): boolean {
 // reports stop firing. An idle server without a GPS feed must not keep
 // pinging aggregators with ghost static data.
 const STATIC_MAX_STALE_MS = 10 * 60 * 1000
+
+// How often another vessel that has not moved is reported again while it
+// is still heard: the 3 minutes of a class A at anchor or moored.
+const UNMOVED_RESEND_MS = 3 * 60 * 1000
 
 // AIS "not available" sentinels for a type-18 report's SOG and COG fields.
 // When Signal K lacks a value the plugin must send the spec sentinel:
@@ -159,7 +163,7 @@ const createPlugin = function (app: ServerAPI) {
   // not re-sent and only recently reported targets get static reports.
   const otherSent = new Map<
     string,
-    { latitude: number; longitude: number; at: number }
+    { latitude: number; longitude: number; timestamp: number; at: number }
   >()
 
   const plugin: Plugin & { started: boolean } = {
@@ -428,13 +432,11 @@ const createPlugin = function (app: ServerAPI) {
       360
     )
     const maxAgeMs = sanitizeRateSeconds(cfg.othervesselsmaxage, 180) * 1000
-    const sources = Array.isArray(cfg.othervesselssources)
-      ? new Set(
-          cfg.othervesselssources.filter(
-            (s: unknown): s is string => typeof s === 'string' && s !== ''
-          )
+    const sources: string[] = Array.isArray(cfg.othervesselssources)
+      ? cfg.othervesselssources.filter(
+          (s: unknown): s is string => typeof s === 'string' && s !== ''
         )
-      : new Set<string>()
+      : []
     const endpoints: Endpoint[] = cfg.endpoints
 
     const send = (messages: string[]) => {
@@ -445,9 +447,10 @@ const createPlugin = function (app: ServerAPI) {
       }
     }
 
-    const currentTargets = (): Map<string, Target> => {
+    type HeardTarget = Target & { timestamp: number }
+    const currentTargets = (): Map<string, HeardTarget> => {
       const now = Date.now()
-      const targets = new Map<string, Target>()
+      const targets = new Map<string, HeardTarget>()
       const add = (tree: unknown, aton: boolean) => {
         if (tree === null || typeof tree !== 'object') return
         for (const [context, node] of Object.entries(tree)) {
@@ -458,12 +461,12 @@ const createPlugin = function (app: ServerAPI) {
             target.mmsi === ownMmsi ||
             target.timestamp === undefined ||
             now - target.timestamp > maxAgeMs ||
-            (sources.size > 0 &&
-              !sources.has(connectionOf(target.source) ?? ''))
+            (sources.length > 0 &&
+              !sources.some((id) => fromConnection(target.source, id)))
           ) {
             continue
           }
-          targets.set(target.mmsi, target)
+          targets.set(target.mmsi, { ...target, timestamp: target.timestamp })
         }
       }
       add(app.getPath('vessels'), false)
@@ -475,9 +478,14 @@ const createPlugin = function (app: ServerAPI) {
       const now = Date.now()
       for (const target of currentTargets().values()) {
         const last = otherSent.get(target.mmsi)
+        // A target that does not move (at anchor, an aid to navigation)
+        // still reports; pass that on at the pace a moored class A
+        // reports, or aggregators drop it as lost.
         if (
           last?.latitude === target.latitude &&
-          last.longitude === target.longitude
+          last.longitude === target.longitude &&
+          (target.timestamp <= last.timestamp ||
+            now - last.at < UNMOVED_RESEND_MS)
         ) {
           continue
         }
@@ -485,6 +493,7 @@ const createPlugin = function (app: ServerAPI) {
         otherSent.set(target.mmsi, {
           latitude: target.latitude,
           longitude: target.longitude,
+          timestamp: target.timestamp,
           at: now
         })
         if (last === undefined) send(staticReport(target))

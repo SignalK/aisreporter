@@ -32,6 +32,19 @@ export interface Target {
 export type SkNode = { [key: string]: unknown }
 
 const AIS_SOG_NOT_AVAILABLE_KN = 102.3
+// 102.2 kn means "102.2 kn or more"; a larger value would overflow the
+// 10-bit field into the not-available sentinel or beyond.
+const AIS_SOG_MAX_KN = 102.2
+// Dimension fields: A and B 9 bits, C and D 6 bits; 511 and 63 mean "this
+// many metres or more".
+const AIS_DIM_BOW_STERN_MAX = 511
+const AIS_DIM_SIDE_MAX = 63
+// Draught: 8 bits of 0.1 m; 25.5 m means "25.5 m or more".
+const AIS_DRAUGHT_MAX_M = 25.5
+// ggencoder ends a type 21 at its last field, bit 271, one short of the
+// type's 272 bits (the last one spare); decoders such as gpsd reject the
+// shorter message.
+const AIS_TYPE21_BITS = 272
 const AIS_COG_NOT_AVAILABLE_DEG = 360
 const AIS_HEADING_NOT_AVAILABLE = 511
 // ROT field: signed 8 bit, -128 is "no turn information available".
@@ -66,6 +79,9 @@ const NAV_STATUS: Readonly<Record<string, number>> = {
 
 const MMSI_PATTERN = /^\d{9}$/
 
+// See NULL_ISLAND_EPSILON_DEG in index.ts: (0, 0) is a GPS without fix.
+const NULL_ISLAND_EPSILON_DEG = 1e-6
+
 // Read a leaf of the full data model, which holds either a bare value
 // (name, mmsi, communication.callsignVhf) or a `{ value, $source,
 // timestamp }` object, whose value may itself be an object the path
@@ -97,11 +113,20 @@ function str(node: unknown, path: string): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// The connection id a Signal K $source starts with ("n2k.43" -> "n2k").
-export function connectionOf(source: string | undefined): string | undefined {
-  if (source === undefined) return undefined
-  const dot = source.indexOf('.')
-  return dot === -1 ? source : source.slice(0, dot)
+// Whether a Signal K $source ("n2k.43", "ttyUSB0.AI") comes from the
+// connection with the given id.
+export function fromConnection(
+  source: string | undefined,
+  connection: string
+): boolean {
+  return (
+    source !== undefined &&
+    (source === connection || source.startsWith(connection + '.'))
+  )
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
 }
 
 export function readTarget(
@@ -122,7 +147,11 @@ export function readTarget(
     typeof value.latitude !== 'number' ||
     typeof value.longitude !== 'number' ||
     !Number.isFinite(value.latitude) ||
-    !Number.isFinite(value.longitude)
+    !Number.isFinite(value.longitude) ||
+    Math.abs(value.latitude) > 90 ||
+    Math.abs(value.longitude) > 180 ||
+    (Math.abs(value.latitude) < NULL_ISLAND_EPSILON_DEG &&
+      Math.abs(value.longitude) < NULL_ISLAND_EPSILON_DEG)
   ) {
     return undefined
   }
@@ -153,7 +182,8 @@ function vesselKind(node: unknown): TargetKind | undefined {
 
 function sogKn(node: unknown): number {
   const sog = num(node, 'navigation.speedOverGround')
-  return sog === undefined ? AIS_SOG_NOT_AVAILABLE_KN : sog * 1.9438444924574
+  if (sog === undefined) return AIS_SOG_NOT_AVAILABLE_KN
+  return clamp(sog * 1.9438444924574, 0, AIS_SOG_MAX_KN)
 }
 
 function normalizedDeg(rad: number): number {
@@ -228,9 +258,23 @@ function atonReport(target: Target): string[] {
     atonname: aisText(str(node, 'name')),
     virtual_aid: leaf(node, 'virtual') === true ? 1 : 0,
     off_position: leaf(node, 'offPosition') === true ? 1 : 0,
+    raim: 0,
+    assigned: 0,
     ...dimensions(node)
   })
-  return fragment(encoded.nmea)
+  return [withPayloadBits(encoded.nmea, AIS_TYPE21_BITS)]
+}
+
+// Re-state how many bits of the last payload character are fill, for a
+// message whose trailing bits ggencoder left out (they are zero already).
+function withPayloadBits(nmea: string, bits: number): string {
+  const fields = nmea.slice(0, nmea.indexOf('*')).split(',')
+  const payload = fields[5] ?? ''
+  const padding = payload.length * 6 - bits
+  if (padding < 0 || padding > 5) return nmea
+  fields[6] = String(padding)
+  const body = fields.join(',')
+  return body + '*' + checksum(body)
 }
 
 // The static report of a vessel: type 5 for class A, type 24 parts A and B
@@ -266,7 +310,7 @@ export function staticReport(target: Target): string[] {
       cargo: shipType ?? 0,
       ...dims,
       ...eta(str(node, 'navigation.destination.eta')),
-      draught: draft ?? 0,
+      draught: draft === undefined ? 0 : clamp(draft, 0, AIS_DRAUGHT_MAX_M),
       destination
     })
     return fragment(encoded.nmea)
@@ -318,19 +362,16 @@ function dimensions(node: unknown): {
   const beam = num(node, 'design.beam') ?? 0
   const fromBow = num(node, 'sensors.ais.fromBow')
   const fromCenter = num(node, 'sensors.ais.fromCenter')
+  const bowStern = (m: number) => clamp(Math.round(m), 0, AIS_DIM_BOW_STERN_MAX)
+  const side = (m: number) => clamp(Math.round(m), 0, AIS_DIM_SIDE_MAX)
   if (fromBow === undefined || fromCenter === undefined) {
-    return {
-      dimA: 0,
-      dimB: Math.round(length),
-      dimC: 0,
-      dimD: Math.round(beam)
-    }
+    return { dimA: 0, dimB: bowStern(length), dimC: 0, dimD: side(beam) }
   }
   return {
-    dimA: Math.round(fromBow),
-    dimB: Math.round(length - fromBow),
-    dimC: Math.round(beam / 2 + fromCenter),
-    dimD: Math.round(beam / 2 - fromCenter)
+    dimA: bowStern(fromBow),
+    dimB: bowStern(length - fromBow),
+    dimC: side(beam / 2 + fromCenter),
+    dimD: side(beam / 2 - fromCenter)
   }
 }
 
@@ -353,8 +394,8 @@ function eta(iso: string | undefined): {
 
 let sequentialId = 0
 
-// ggencoder always writes a single sentence, which for types 5 and 21 is
-// longer than NMEA allows. Split the payload into fragments that share a
+// ggencoder always writes a single sentence, which for type 5 is longer
+// than NMEA allows. Split the payload into fragments that share a
 // sequential message id, the padding bits staying on the last one.
 export function fragment(nmea: string): string[] {
   const fields = nmea.slice(0, nmea.indexOf('*')).split(',')
