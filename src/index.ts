@@ -400,7 +400,7 @@ const createPlugin = function (app: ServerAPI) {
         othervesselsexcludedsources: {
           type: 'array',
           title:
-            'Never report other vessels from these connections. Only targets received as AIS messages are reported, never those a plugin adds; list a connection here only if it brings AIS from the internet.',
+            "Ignore other vessels' reports from these connections. Only targets received as AIS messages are reported, never those a plugin adds; list a connection here only if it brings AIS from the internet.",
           items: { type: 'string', title: 'Connection id' },
           default: []
         },
@@ -505,9 +505,15 @@ const createPlugin = function (app: ServerAPI) {
       }
     }, updateRateSec * 1000)
 
+    // Static reports only for targets whose position went out recently, as
+    // for the own vessel: the position timer's cleanup may run seldom.
     otherStaticTimer = setInterval(() => {
+      const now = Date.now()
       for (const target of currentTargets().values()) {
-        if (otherSent.has(target.mmsi)) send(staticReport(target))
+        const sent = otherSent.get(target.mmsi)
+        if (sent !== undefined && now - sent.at <= STATIC_MAX_STALE_MS) {
+          send(staticReport(target))
+        }
       }
     }, staticRateSec * 1000)
   }

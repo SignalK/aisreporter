@@ -27,7 +27,7 @@ reports only targets whose position came in as an AIS message: NMEA
 sentence. Targets that a plugin adds, such as the vessels
 `signalk-p2p` brings from the internet, are left out without any
 setting. Only if a connection itself brings AIS from the internet, list
-it under _Never report other vessels from these connections_.
+it under _Ignore other vessels' reports from these connections_.
 
 ## Installation
 

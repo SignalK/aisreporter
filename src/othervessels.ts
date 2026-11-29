@@ -401,6 +401,10 @@ export function staticReport(target: Target): string[] {
   const callsign = aisText(str(node, 'communication.callsignVhf'))
   const shipType = num(node, 'design.aisShipType.id')
   const dims = dimensions(node)
+  // Any dimension known: a target may report its antenna position from
+  // the bow (A) without the length that would give B.
+  const hasDims =
+    dims.dimA !== 0 || dims.dimB !== 0 || dims.dimC !== 0 || dims.dimD !== 0
   if (target.kind === 'ATON') return []
   if (target.kind === 'A') {
     const imo = str(node, 'registrations.imo')?.replace(/\D/g, '')
@@ -412,7 +416,7 @@ export function staticReport(target: Target): string[] {
       callsign === undefined &&
       !imo &&
       shipType === undefined &&
-      dims.dimB === 0
+      !hasDims
     ) {
       return []
     }
@@ -443,7 +447,7 @@ export function staticReport(target: Target): string[] {
       }).nmea
     )
   }
-  if (shipType !== undefined || callsign !== undefined || dims.dimB !== 0) {
+  if (shipType !== undefined || callsign !== undefined || hasDims) {
     messages.push(
       new AisEncode({
         aistype: 24,

@@ -218,13 +218,20 @@ describe('other vessels: reading targets', () => {
         'n2k.43': { value: 5, pgn: 129038 }
       }
     }
-    vessel.navigation.courseOverGroundTrue = {
-      value: 1,
-      $source: 'signalk-p2p.XX'
+    for (const path of [
+      'courseOverGroundTrue',
+      'headingTrue',
+      'rateOfTurn',
+      'state'
+    ]) {
+      vessel.navigation[path].$source = 'signalk-p2p.XX'
     }
     const decoded = decode(positionReport(readTarget(vessel, undefined)!))
     expect(decoded.sog).to.be.closeTo(9.7, 0.1)
     expect(decoded.cog).to.equal(360)
+    expect(decoded.hdg).to.equal(511)
+    expect(decoded.rot).to.equal(-128)
+    expect(decoded.navstatus).to.equal(15)
   })
 
   it('matches a $source to its connection id, dots in the id included', () => {
@@ -323,6 +330,20 @@ describe('other vessels: encoding', () => {
     const fields = sentences[0]!.split('*')[0]!.split(',')
     expect(fields[5]!.length * 6 - Number(fields[6])).to.equal(272)
     expect(staticReport(target)).to.deep.equal([])
+  })
+
+  it('sends class B part B when only the antenna offset from the bow is known', () => {
+    const vessel = classA() as any
+    vessel.sensors.ais.class.value = 'B'
+    delete vessel.communication
+    delete vessel.design
+    const statics = staticReport(readTarget(vessel, undefined)!).map(
+      (s) => new AisDecode(s)
+    )
+    expect(statics.map((d: any) => [d.aistype, d.part])).to.deep.equal([
+      [24, 0],
+      [24, 1]
+    ])
   })
 
   it('caps speed, draught and dimensions at the largest value their fields hold', () => {
