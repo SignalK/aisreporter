@@ -499,7 +499,12 @@ const createPlugin = function (app: ServerAPI) {
       // as new, whenever the record was last pruned.
       const known = last !== undefined && now - last.at <= STATIC_MAX_STALE_MS
       const recent = known
-        ? last.recent.filter((sent) => now - sent.at < DUPLICATE_WINDOW_MS)
+        ? last.recent.filter((sent) => {
+            // A clock set back (a time sync at boot) makes the age negative:
+            // such an entry is no longer within the window.
+            const age = now - sent.at
+            return age >= 0 && age < DUPLICATE_WINDOW_MS
+          })
         : []
       if (recent.some((sent) => sent.nmea === nmea)) return
       send(sentences)

@@ -2069,6 +2069,29 @@ describe('aisreporter other vessels', () => {
     }
   })
 
+  it('sends a report again after the clock was set back', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    try {
+      const ts = now()
+      t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      Date.now = () => realNow() - 60 * 60 * 1000
+      const earlier = new Date(Date.now()).toISOString()
+      t.deliver(
+        message(A, NMEA2000(129038), earlier),
+        node('227006760', 'A', earlier)
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 1).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 1)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
   it('sends a changed status at the same position', async () => {
     const t = await harness()
     const ts = now()
