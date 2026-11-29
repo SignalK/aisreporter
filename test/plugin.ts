@@ -22,6 +22,7 @@ const createPlugin = require('../src/index')
 interface Harness {
   app: any
   selfPathValues: Record<string, unknown>
+  pathValues: Record<string, unknown>
   savedOptions: Array<Record<string, unknown>>
   received: Buffer[]
   port: number
@@ -46,10 +47,15 @@ async function createHarness(): Promise<Harness> {
 
   const selfPathValues: Record<string, unknown> = { mmsi: '123456789' }
   const savedOptions: Array<Record<string, unknown>> = []
+  const pathValues: Record<string, unknown> = {}
 
   const app = {
+    selfId: 'urn:mrn:imo:mmsi:123456789',
     getSelfPath(key: string) {
       return selfPathValues[key]
+    },
+    getPath(key: string) {
+      return pathValues[key]
     },
     savePluginOptions(
       opts: Record<string, unknown>,
@@ -65,6 +71,7 @@ async function createHarness(): Promise<Harness> {
   return {
     app,
     selfPathValues,
+    pathValues,
     savedOptions,
     received,
     port,
@@ -1708,5 +1715,93 @@ describe('aisreporter plugin falls through its defensive branches', () => {
     expect(plugin.statusMessage()).to.equal(
       'Last sent messages: position  Static part 0:  Static part 1: '
     )
+  })
+})
+
+describe('aisreporter other vessels', () => {
+  const otherVessel = (
+    mmsi: string,
+    aisClass: string,
+    $source: string,
+    timestamp = new Date().toISOString()
+  ) => ({
+    mmsi,
+    sensors: { ais: { class: { value: aisClass } } },
+    navigation: {
+      position: {
+        value: { latitude: -22.3, longitude: 166.4 },
+        $source,
+        timestamp
+      }
+    }
+  })
+
+  async function run(
+    vessels: Record<string, unknown>,
+    options: Record<string, unknown> = {}
+  ): Promise<string[]> {
+    const h = await createHarness()
+    h.pathValues['vessels'] = vessels
+    const plugin = createPlugin(h.app)
+    plugin.start({
+      endpoints: [{ ipaddress: '127.0.0.1', port: h.port }],
+      updaterate: 999,
+      staticupdaterate: 999,
+      othervesselsupdaterate: 0.01,
+      othervesselsstaticupdaterate: 999,
+      ...options
+    })
+    await wait(60)
+    plugin.stop()
+    await h.close()
+    const { AisDecode } = require('ggencoder')
+    const session = {}
+    return h.received
+      .map((b) => new AisDecode(b.toString().trim(), session))
+      .filter((d: any) => d.valid)
+      .map((d: any) => `${d.aistype}:${d.mmsi}`)
+  }
+
+  it('reports received class A and B vessels by default, each once while it does not move', async () => {
+    const sent = await run({
+      'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43'),
+      'urn:mrn:imo:mmsi:503123456': otherVessel('503123456', 'B', 'n2k.12')
+    })
+    expect(sent.filter((s) => s === '1:227006760')).to.have.length(1)
+    expect(sent.filter((s) => s === '18:503123456')).to.have.length(1)
+  })
+
+  it('never reports the own vessel or a target not heard for too long', async () => {
+    const sent = await run({
+      'urn:mrn:imo:mmsi:123456789': otherVessel('123456789', 'B', 'n2k.1'),
+      'urn:mrn:imo:mmsi:227006760': otherVessel(
+        '227006760',
+        'A',
+        'n2k.43',
+        new Date(Date.now() - 10 * 60 * 1000).toISOString()
+      )
+    })
+    expect(sent).to.deep.equal([])
+  })
+
+  it('reports only the connections listed', async () => {
+    const sent = await run(
+      {
+        'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43'),
+        'urn:mrn:imo:mmsi:503123456': otherVessel('503123456', 'B', 'aishub')
+      },
+      { othervesselssources: ['n2k'] }
+    )
+    expect(sent).to.deep.equal(['1:227006760'])
+  })
+
+  it('reports nothing of other vessels when switched off', async () => {
+    const sent = await run(
+      {
+        'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43')
+      },
+      { othervessels: false }
+    )
+    expect(sent).to.deep.equal([])
   })
 })

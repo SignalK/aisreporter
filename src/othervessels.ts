@@ -1,0 +1,391 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { AisEncode } from 'ggencoder'
+
+// The AIS reports of the other vessels and aids to navigation in the
+// Signal K data model, encoded from that model the same way as the own
+// vessel's reports.
+
+export type TargetKind = 'A' | 'B' | 'ATON'
+
+export interface Target {
+  mmsi: string
+  kind: TargetKind
+  latitude: number
+  longitude: number
+  timestamp: number | undefined
+  source: string | undefined
+  node: SkNode
+}
+
+export type SkNode = { [key: string]: unknown }
+
+const AIS_SOG_NOT_AVAILABLE_KN = 102.3
+const AIS_COG_NOT_AVAILABLE_DEG = 360
+const AIS_HEADING_NOT_AVAILABLE = 511
+// ROT field: signed 8 bit, -128 is "no turn information available".
+const AIS_ROT_NOT_AVAILABLE = -128
+const AIS_ROT_MAX = 126
+// Navigational status 15: "undefined (default)".
+const AIS_NAVSTATUS_DEFAULT = 15
+// ETA "not available": month 0, day 0, hour 24, minute 60.
+const AIS_ETA_NOT_AVAILABLE = { etaMo: 0, etaDay: 0, etaHr: 24, etaMin: 60 }
+// An NMEA sentence may be at most 82 characters long; 60 payload
+// characters per fragment keeps every AIVDM sentence inside that limit.
+const MAX_FRAGMENT_PAYLOAD = 60
+
+// Signal K navigation.state values, numbered as AIS navigational status.
+const NAV_STATUS: Readonly<Record<string, number>> = {
+  motoring: 0,
+  anchored: 1,
+  'not under command': 2,
+  'restricted manouverability': 3,
+  'constrained by draft': 4,
+  moored: 5,
+  aground: 6,
+  fishing: 7,
+  sailing: 8,
+  'hazardous material high speed': 9,
+  'hazardous material wing in ground': 10,
+  'power-driven vessel towing astern': 11,
+  'power-driven vessel pushing ahead or towing alongside': 12,
+  'ais-sart': 14,
+  default: 15
+}
+
+const MMSI_PATTERN = /^\d{9}$/
+
+// Read a leaf of the full data model, which holds either a bare value
+// (name, mmsi, communication.callsignVhf) or a `{ value, $source,
+// timestamp }` object, whose value may itself be an object the path
+// continues into (design.length.overall). Null is the server's "stopped
+// updating".
+export function leaf(node: unknown, path: string): unknown {
+  let current: unknown = node
+  for (const key of path.split('.')) {
+    if (current === null || typeof current !== 'object') return undefined
+    const object = current as SkNode
+    current =
+      key in object
+        ? object[key]
+        : (object.value as SkNode | null | undefined)?.[key]
+  }
+  if (current !== null && typeof current === 'object' && 'value' in current) {
+    current = (current as SkNode).value
+  }
+  return current === null ? undefined : current
+}
+
+function num(node: unknown, path: string): number | undefined {
+  const value = leaf(node, path)
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function str(node: unknown, path: string): string | undefined {
+  const value = leaf(node, path)
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+// The connection id a Signal K $source starts with ("n2k.43" -> "n2k").
+export function connectionOf(source: string | undefined): string | undefined {
+  if (source === undefined) return undefined
+  const dot = source.indexOf('.')
+  return dot === -1 ? source : source.slice(0, dot)
+}
+
+export function readTarget(
+  node: unknown,
+  kind: TargetKind | undefined
+): Target | undefined {
+  if (node === null || typeof node !== 'object') return undefined
+  const mmsi = leaf(node, 'mmsi')
+  if (typeof mmsi !== 'string' || !MMSI_PATTERN.test(mmsi)) return undefined
+  const resolvedKind = kind ?? vesselKind(node)
+  if (resolvedKind === undefined) return undefined
+  const navigation = (node as SkNode).navigation as SkNode | undefined
+  const position = navigation?.position as SkNode | undefined
+  const value = leaf(node, 'navigation.position') as
+    { latitude?: unknown; longitude?: unknown } | undefined
+  if (
+    value === undefined ||
+    typeof value.latitude !== 'number' ||
+    typeof value.longitude !== 'number' ||
+    !Number.isFinite(value.latitude) ||
+    !Number.isFinite(value.longitude)
+  ) {
+    return undefined
+  }
+  const timestamp =
+    typeof position?.timestamp === 'string'
+      ? Date.parse(position.timestamp)
+      : NaN
+  return {
+    mmsi,
+    kind: resolvedKind,
+    latitude: value.latitude,
+    longitude: value.longitude,
+    timestamp: Number.isNaN(timestamp) ? undefined : timestamp,
+    source:
+      typeof position?.$source === 'string' ? position.$source : undefined,
+    node: node as SkNode
+  }
+}
+
+// Class A and B come from the transponder class the AIS decoder recorded.
+// A vessel without one (or a base station, SAR aircraft) is not re-sent:
+// guessing the class would pick the wrong report type.
+function vesselKind(node: unknown): TargetKind | undefined {
+  const aisClass = str(node, 'sensors.ais.class')
+  if (aisClass === 'A' || aisClass === 'B') return aisClass
+  return undefined
+}
+
+function sogKn(node: unknown): number {
+  const sog = num(node, 'navigation.speedOverGround')
+  return sog === undefined ? AIS_SOG_NOT_AVAILABLE_KN : sog * 1.9438444924574
+}
+
+function normalizedDeg(rad: number): number {
+  return ((((rad * 180) / Math.PI) % 360) + 360) % 360
+}
+
+function cogDeg(node: unknown): number {
+  const cog = num(node, 'navigation.courseOverGroundTrue')
+  return cog === undefined ? AIS_COG_NOT_AVAILABLE_DEG : normalizedDeg(cog)
+}
+
+function headingDeg(node: unknown): number {
+  const heading = num(node, 'navigation.headingTrue')
+  return heading === undefined
+    ? AIS_HEADING_NOT_AVAILABLE
+    : normalizedDeg(heading)
+}
+
+// AIS encodes rate of turn as 4.733 * sqrt(degrees per minute), signed.
+export function rotField(rateOfTurnRadPerSec: number | undefined): number {
+  if (rateOfTurnRadPerSec === undefined) return AIS_ROT_NOT_AVAILABLE
+  const degPerMin = (rateOfTurnRadPerSec * 180 * 60) / Math.PI
+  const magnitude = Math.min(
+    AIS_ROT_MAX,
+    Math.round(4.733 * Math.sqrt(Math.abs(degPerMin)))
+  )
+  return degPerMin < 0 ? -magnitude : magnitude
+}
+
+function navStatus(node: unknown): number {
+  const state = str(node, 'navigation.state')
+  return state === undefined
+    ? AIS_NAVSTATUS_DEFAULT
+    : (NAV_STATUS[state] ?? AIS_NAVSTATUS_DEFAULT)
+}
+
+export function positionReport(target: Target): string[] {
+  const { node } = target
+  if (target.kind === 'ATON') return atonReport(target)
+  const common = {
+    repeat: 0,
+    mmsi: target.mmsi,
+    lat: target.latitude,
+    lon: target.longitude,
+    sog: sogKn(node),
+    cog: cogDeg(node),
+    hdg: headingDeg(node),
+    accuracy: 0
+  }
+  const encoded =
+    target.kind === 'A'
+      ? new AisEncode({
+          ...common,
+          aistype: 1,
+          navstatus: navStatus(node),
+          rot: rotField(num(node, 'navigation.rateOfTurn'))
+        })
+      : new AisEncode({ ...common, aistype: 18 })
+  return [encoded.nmea]
+}
+
+function atonReport(target: Target): string[] {
+  const { node } = target
+  const encoded = new AisEncode({
+    aistype: 21,
+    repeat: 0,
+    mmsi: target.mmsi,
+    lat: target.latitude,
+    lon: target.longitude,
+    accuracy: 0,
+    aid_type: num(node, 'atonType.id') ?? 0,
+    atonname: aisText(str(node, 'name')),
+    virtual_aid: leaf(node, 'virtual') === true ? 1 : 0,
+    off_position: leaf(node, 'offPosition') === true ? 1 : 0,
+    ...dimensions(node)
+  })
+  return fragment(encoded.nmea)
+}
+
+// The static report of a vessel: type 5 for class A, type 24 parts A and B
+// for class B. Empty when the model holds nothing to report.
+export function staticReport(target: Target): string[] {
+  const { node } = target
+  const name = aisText(str(node, 'name'))
+  const callsign = aisText(str(node, 'communication.callsignVhf'))
+  const shipType = num(node, 'design.aisShipType.id')
+  const dims = dimensions(node)
+  if (target.kind === 'ATON') return []
+  if (target.kind === 'A') {
+    const imo = str(node, 'registrations.imo')?.replace(/\D/g, '')
+    const draft =
+      num(node, 'design.draft.current') ?? num(node, 'design.draft.maximum')
+    const destination = aisText(str(node, 'navigation.destination.commonName'))
+    if (
+      name === undefined &&
+      callsign === undefined &&
+      !imo &&
+      shipType === undefined &&
+      dims.dimB === 0
+    ) {
+      return []
+    }
+    const encoded = new AisEncode({
+      aistype: 5,
+      repeat: 0,
+      mmsi: target.mmsi,
+      imo: imo ? Number(imo) : 0,
+      callsign,
+      shipname: name,
+      cargo: shipType ?? 0,
+      ...dims,
+      ...eta(str(node, 'navigation.destination.eta')),
+      draught: draft ?? 0,
+      destination
+    })
+    return fragment(encoded.nmea)
+  }
+  const messages: string[] = []
+  if (name !== undefined) {
+    messages.push(
+      new AisEncode({
+        aistype: 24,
+        repeat: 0,
+        part: 0,
+        mmsi: target.mmsi,
+        shipname: name
+      }).nmea
+    )
+  }
+  if (shipType !== undefined || callsign !== undefined || dims.dimB !== 0) {
+    messages.push(
+      new AisEncode({
+        aistype: 24,
+        repeat: 0,
+        part: 1,
+        mmsi: target.mmsi,
+        cargo: shipType ?? 0,
+        callsign,
+        ...dims
+      }).nmea
+    )
+  }
+  return messages
+}
+
+// AIS 6-bit text has no lower case and only a subset of ASCII; anything
+// else would encode as a different character.
+function aisText(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined
+  return text.toUpperCase().replace(/[^ -_]/g, ' ')
+}
+
+// A to D as the target reported them: the AIS decoder stores its antenna
+// offsets as sensors.ais.fromBow and fromCenter, which reproduce them.
+function dimensions(node: unknown): {
+  dimA: number
+  dimB: number
+  dimC: number
+  dimD: number
+} {
+  const length = num(node, 'design.length.overall') ?? 0
+  const beam = num(node, 'design.beam') ?? 0
+  const fromBow = num(node, 'sensors.ais.fromBow')
+  const fromCenter = num(node, 'sensors.ais.fromCenter')
+  if (fromBow === undefined || fromCenter === undefined) {
+    return {
+      dimA: 0,
+      dimB: Math.round(length),
+      dimC: 0,
+      dimD: Math.round(beam)
+    }
+  }
+  return {
+    dimA: Math.round(fromBow),
+    dimB: Math.round(length - fromBow),
+    dimC: Math.round(beam / 2 + fromCenter),
+    dimD: Math.round(beam / 2 - fromCenter)
+  }
+}
+
+function eta(iso: string | undefined): {
+  etaMo: number
+  etaDay: number
+  etaHr: number
+  etaMin: number
+} {
+  const time = iso === undefined ? NaN : Date.parse(iso)
+  if (Number.isNaN(time)) return AIS_ETA_NOT_AVAILABLE
+  const date = new Date(time)
+  return {
+    etaMo: date.getUTCMonth() + 1,
+    etaDay: date.getUTCDate(),
+    etaHr: date.getUTCHours(),
+    etaMin: date.getUTCMinutes()
+  }
+}
+
+let sequentialId = 0
+
+// ggencoder always writes a single sentence, which for types 5 and 21 is
+// longer than NMEA allows. Split the payload into fragments that share a
+// sequential message id, the padding bits staying on the last one.
+export function fragment(nmea: string): string[] {
+  const fields = nmea.slice(0, nmea.indexOf('*')).split(',')
+  const payload = fields[5] ?? ''
+  const padding = fields[6] ?? '0'
+  if (payload.length <= MAX_FRAGMENT_PAYLOAD) return [nmea]
+  const count = Math.ceil(payload.length / MAX_FRAGMENT_PAYLOAD)
+  const id = sequentialId
+  sequentialId = (sequentialId + 1) % 10
+  const sentences: string[] = []
+  for (let i = 0; i < count; i++) {
+    const part = payload.slice(
+      i * MAX_FRAGMENT_PAYLOAD,
+      (i + 1) * MAX_FRAGMENT_PAYLOAD
+    )
+    const body = [
+      fields[0],
+      String(count),
+      String(i + 1),
+      String(id),
+      fields[4],
+      part,
+      i === count - 1 ? padding : '0'
+    ].join(',')
+    sentences.push(body + '*' + checksum(body))
+  }
+  return sentences
+}
+
+function checksum(body: string): string {
+  let sum = 0
+  for (let i = 1; i < body.length; i++) sum ^= body.charCodeAt(i)
+  return sum.toString(16).toUpperCase().padStart(2, '0')
+}

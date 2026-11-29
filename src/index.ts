@@ -16,6 +16,13 @@
 import { AisEncode } from 'ggencoder'
 import * as dgram from 'dgram'
 import type { Plugin, Position, ServerAPI } from '@signalk/server-api'
+import {
+  connectionOf,
+  positionReport,
+  readTarget,
+  staticReport,
+  type Target
+} from './othervessels'
 
 // Some GPS / chartplotter sources emit (0, 0) as a sentinel when they
 // have no fix (e.g. while powering down), and Signal K has no explicit
@@ -146,6 +153,14 @@ const createPlugin = function (app: ServerAPI) {
   // with empty slots while the plugin is in fact disabled because of a
   // missing mmsi or an outdated server.
   let lastStartError: string | undefined
+  let otherPositionTimer: NodeJS.Timeout | undefined
+  let otherStaticTimer: NodeJS.Timeout | undefined
+  // Per MMSI: the position last sent and when, so an unchanged target is
+  // not re-sent and only recently reported targets get static reports.
+  const otherSent = new Map<
+    string,
+    { latitude: number; longitude: number; at: number }
+  >()
 
   const plugin: Plugin & { started: boolean } = {
     start: function (props: any) {
@@ -271,6 +286,10 @@ const createPlugin = function (app: ServerAPI) {
       }
 
       staticTimer = setInterval(sendStaticReport, staticRateSec * 1000)
+
+      if (cfg.othervessels !== false) {
+        startOtherVessels(mmsi, cfg)
+      }
     },
 
     stop: function () {
@@ -286,6 +305,15 @@ const createPlugin = function (app: ServerAPI) {
         clearInterval(lastPositionTimer)
         lastPositionTimer = undefined
       }
+      if (otherPositionTimer) {
+        clearInterval(otherPositionTimer)
+        otherPositionTimer = undefined
+      }
+      if (otherStaticTimer) {
+        clearInterval(otherStaticTimer)
+        otherStaticTimer = undefined
+      }
+      otherSent.clear()
       // Without closing the UDP socket, the event loop stays alive after
       // the plugin stops. Matters for tests (mocha won't exit) and for any
       // host that may stop + restart the plugin many times.
@@ -305,13 +333,16 @@ const createPlugin = function (app: ServerAPI) {
 
     statusMessage: function () {
       if (lastStartError !== undefined) return lastStartError
-      return `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
+      const own = `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
+      return otherSent.size > 0
+        ? `${own} Other vessels: ${otherSent.size} reported in the last 10 minutes`
+        : own
     },
     started: false,
     id: 'aisreporter',
     name: 'Ais Reporter',
     description:
-      "Plugin that reports self's position periodically to Marine Traffic and/or AISHub via UDP AIS messages",
+      "Plugin that reports self's position, and the AIS targets it receives, periodically to Marine Traffic and/or AISHub via UDP AIS messages",
     schema: {
       type: 'object',
       properties: {
@@ -355,12 +386,120 @@ const createPlugin = function (app: ServerAPI) {
           title:
             'Keep sending last known position when position data is not updated',
           default: false
+        },
+        othervessels: {
+          type: 'boolean',
+          title:
+            'Also report the other vessels and aids to navigation received by your own AIS',
+          default: true
+        },
+        othervesselssources: {
+          type: 'array',
+          title:
+            'Only report other vessels from these connections (empty: all). Aggregators accept only data from your own receiver: leave out any connection that brings AIS from the internet.',
+          items: { type: 'string', title: 'Connection id' },
+          default: []
+        },
+        othervesselsupdaterate: {
+          type: 'number',
+          title: 'Other vessels: Position Update Rate (s)',
+          default: 30
+        },
+        othervesselsstaticupdaterate: {
+          type: 'number',
+          title: 'Other vessels: Static Update Rate (s)',
+          default: 360
+        },
+        othervesselsmaxage: {
+          type: 'number',
+          title: 'Other vessels: skip targets not heard for (s)',
+          default: 180
         }
       }
     }
   }
 
   return plugin
+
+  function startOtherVessels(ownMmsi: string, cfg: Record<string, any>) {
+    const updateRateSec = sanitizeRateSeconds(cfg.othervesselsupdaterate, 30)
+    const staticRateSec = sanitizeRateSeconds(
+      cfg.othervesselsstaticupdaterate,
+      360
+    )
+    const maxAgeMs = sanitizeRateSeconds(cfg.othervesselsmaxage, 180) * 1000
+    const sources = Array.isArray(cfg.othervesselssources)
+      ? new Set(
+          cfg.othervesselssources.filter(
+            (s: unknown): s is string => typeof s === 'string' && s !== ''
+          )
+        )
+      : new Set<string>()
+    const endpoints: Endpoint[] = cfg.endpoints
+
+    const send = (messages: string[]) => {
+      for (const nmea of messages) {
+        endpoints.forEach((endpoint) => {
+          sendReportMsg(nmea, endpoint.ipaddress, endpoint.port)
+        })
+      }
+    }
+
+    const currentTargets = (): Map<string, Target> => {
+      const now = Date.now()
+      const targets = new Map<string, Target>()
+      const add = (tree: unknown, aton: boolean) => {
+        if (tree === null || typeof tree !== 'object') return
+        for (const [context, node] of Object.entries(tree)) {
+          if (context === app.selfId) continue
+          const target = readTarget(node, aton ? 'ATON' : undefined)
+          if (
+            target === undefined ||
+            target.mmsi === ownMmsi ||
+            target.timestamp === undefined ||
+            now - target.timestamp > maxAgeMs ||
+            (sources.size > 0 &&
+              !sources.has(connectionOf(target.source) ?? ''))
+          ) {
+            continue
+          }
+          targets.set(target.mmsi, target)
+        }
+      }
+      add(app.getPath('vessels'), false)
+      add(app.getPath('atons'), true)
+      return targets
+    }
+
+    otherPositionTimer = setInterval(() => {
+      const now = Date.now()
+      for (const target of currentTargets().values()) {
+        const last = otherSent.get(target.mmsi)
+        if (
+          last?.latitude === target.latitude &&
+          last.longitude === target.longitude
+        ) {
+          continue
+        }
+        send(positionReport(target))
+        otherSent.set(target.mmsi, {
+          latitude: target.latitude,
+          longitude: target.longitude,
+          at: now
+        })
+        if (last === undefined) send(staticReport(target))
+      }
+      for (const [mmsi, sent] of otherSent) {
+        if (now - sent.at > STATIC_MAX_STALE_MS) otherSent.delete(mmsi)
+      }
+    }, updateRateSec * 1000)
+
+    otherStaticTimer = setInterval(() => {
+      for (const target of currentTargets().values()) {
+        if (otherSent.has(target.mmsi)) send(staticReport(target))
+      }
+    }, staticRateSec * 1000)
+  }
 
   function sendReportMsg(msg: string, ip: string, port: number): void {
     debug(ip + ':' + port + ' ' + msg)

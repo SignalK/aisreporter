@@ -1,0 +1,183 @@
+import { expect } from 'chai'
+import {
+  connectionOf,
+  fragment,
+  positionReport,
+  readTarget,
+  rotField,
+  staticReport
+} from '../src/othervessels'
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { AisDecode, AisEncode } = require('ggencoder')
+
+function decode(sentences: string[]) {
+  const session = {}
+  let decoded: any
+  for (const sentence of sentences) {
+    decoded = new AisDecode(sentence, session)
+  }
+  return decoded
+}
+
+const NOW = '2026-11-29T06:00:00.000Z'
+
+function classA() {
+  return {
+    mmsi: '227006760',
+    name: 'Ever Given',
+    communication: { callsignVhf: 'H3RC' },
+    registrations: { imo: 'IMO 9811000' },
+    sensors: {
+      ais: {
+        class: { value: 'A' },
+        fromBow: { value: 50 },
+        fromCenter: { value: 5 }
+      }
+    },
+    design: {
+      length: { value: { overall: 400 } },
+      beam: { value: 58 },
+      draft: { value: { current: 14.5 } },
+      aisShipType: { value: { id: 70, name: 'Cargo' } }
+    },
+    navigation: {
+      position: {
+        value: { latitude: -22.25, longitude: 166.45 },
+        $source: 'n2k.43',
+        timestamp: NOW
+      },
+      speedOverGround: { value: 5 },
+      courseOverGroundTrue: { value: Math.PI / 2 },
+      headingTrue: { value: Math.PI },
+      rateOfTurn: { value: -0.01 },
+      state: { value: 'moored' },
+      destination: {
+        commonName: { value: 'Noumea' },
+        eta: { value: '2026-12-01T08:30:00.000Z' }
+      }
+    }
+  }
+}
+
+describe('other vessels: reading targets', () => {
+  it('reads a class A vessel with its position, source and timestamp', () => {
+    const target = readTarget(classA(), undefined)
+    expect(target).to.include({
+      mmsi: '227006760',
+      kind: 'A',
+      latitude: -22.25,
+      longitude: 166.45,
+      source: 'n2k.43',
+      timestamp: Date.parse(NOW)
+    })
+  })
+
+  it('skips a vessel without AIS class, MMSI or position', () => {
+    const noClass = classA() as any
+    delete noClass.sensors
+    expect(readTarget(noClass, undefined)).to.equal(undefined)
+    expect(readTarget({ ...classA(), mmsi: '1234' }, undefined)).to.equal(
+      undefined
+    )
+    const noPosition = classA() as any
+    noPosition.navigation.position.value = null
+    expect(readTarget(noPosition, undefined)).to.equal(undefined)
+  })
+
+  it('takes the connection id from a $source', () => {
+    expect(connectionOf('n2k.43')).to.equal('n2k')
+    expect(connectionOf('aishub')).to.equal('aishub')
+    expect(connectionOf(undefined)).to.equal(undefined)
+  })
+})
+
+describe('other vessels: encoding', () => {
+  it('encodes a class A position as type 1 with status and rate of turn', () => {
+    const target = readTarget(classA(), undefined)!
+    const decoded = decode(positionReport(target))
+    expect(decoded.aistype).to.equal(1)
+    expect(decoded.mmsi).to.equal('227006760')
+    expect(decoded.navstatus).to.equal(5)
+    expect(decoded.lat).to.be.closeTo(-22.25, 1e-4)
+    expect(decoded.lon).to.be.closeTo(166.45, 1e-4)
+    expect(decoded.sog).to.be.closeTo(9.7, 0.1)
+    expect(decoded.cog).to.be.closeTo(90, 0.1)
+    expect(decoded.hdg).to.equal(180)
+    expect(decoded.rot).to.be.lessThan(0)
+  })
+
+  it('encodes class A static data as type 5 in two NMEA-length fragments', () => {
+    const sentences = staticReport(readTarget(classA(), undefined)!)
+    expect(sentences).to.have.length(2)
+    for (const s of sentences) expect(s.length).to.be.at.most(82)
+    const decoded = decode(sentences)
+    expect(decoded.valid).to.equal(true)
+    expect(decoded.aistype).to.equal(5)
+    expect(decoded.shipname).to.equal('EVER GIVEN')
+    expect(decoded.callsign).to.equal('H3RC')
+    expect(decoded.imo).to.equal(9811000)
+    expect(decoded.destination).to.equal('NOUMEA')
+    expect(decoded.draught).to.equal(14.5)
+    expect(decoded.dimA).to.equal(50)
+    expect(decoded.dimB).to.equal(350)
+    expect(decoded.dimC).to.equal(34)
+    expect(decoded.dimD).to.equal(24)
+    expect(decoded.etaMo).to.equal(12)
+    expect(decoded.etaDay).to.equal(1)
+    expect(decoded.etaHr).to.equal(8)
+    expect(decoded.etaMin).to.equal(30)
+  })
+
+  it('encodes class B as type 18 and type 24 parts A and B', () => {
+    const vessel = classA() as any
+    vessel.sensors.ais.class.value = 'B'
+    const target = readTarget(vessel, undefined)!
+    expect(decode(positionReport(target)).aistype).to.equal(18)
+    const statics = staticReport(target).map((s) => new AisDecode(s))
+    expect(statics.map((d: any) => [d.aistype, d.part])).to.deep.equal([
+      [24, 0],
+      [24, 1]
+    ])
+    expect(statics[0].shipname).to.equal('EVER GIVEN')
+  })
+
+  it('encodes an aid to navigation as type 21', () => {
+    const aton = {
+      mmsi: '992271234',
+      name: 'Amedee',
+      atonType: { value: { id: 3, name: 'Fixed light' } },
+      navigation: {
+        position: {
+          value: { latitude: -22.48, longitude: 166.47 },
+          timestamp: NOW
+        }
+      }
+    }
+    const target = readTarget(aton, 'ATON')!
+    const sentences = positionReport(target)
+    for (const s of sentences) expect(s.length).to.be.at.most(82)
+    const decoded = decode(sentences)
+    expect(decoded.aistype).to.equal(21)
+    expect(decoded.mmsi).to.equal('992271234')
+    expect(staticReport(target)).to.deep.equal([])
+  })
+
+  it('sends "no rate of turn" when the model has none, and caps a fast turn', () => {
+    expect(rotField(undefined)).to.equal(-128)
+    expect(rotField(0)).to.equal(0)
+    expect(rotField(10)).to.equal(126)
+    expect(rotField(-10)).to.equal(-126)
+  })
+
+  it('leaves a sentence that fits NMEA as it is', () => {
+    const nmea = new AisEncode({
+      aistype: 18,
+      repeat: 0,
+      mmsi: '123456789',
+      lat: 1,
+      lon: 2
+    }).nmea
+    expect(fragment(nmea)).to.deep.equal([nmea])
+  })
+})
