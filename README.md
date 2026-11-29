@@ -67,7 +67,7 @@ with Node `>=22`.
 | `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked).                |
 | `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                                           |
 | `othervessels`                 | `true`  | Also report the other vessels and aids to navigation in the Signal K data model.                                      |
-| `othervesselsexcludedsources`  | `[]`    | Connection ids (the part of `$source` before the first dot) whose targets are never reported.                         |
+| `othervesselsexcludedsources`  | `[]`    | Connection ids whose reports of other vessels are ignored; a target the own receiver also heard is still reported.    |
 | `othervesselsupdaterate`       | `30` s  | Position report interval for other vessels; a target that has not moved is re-sent every 3 minutes while it is heard. |
 | `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                                             |
 | `othervesselsmaxage`           | `180` s | A target whose position is older than this is not reported.                                                           |

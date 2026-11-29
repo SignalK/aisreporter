@@ -1786,6 +1786,13 @@ describe('aisreporter other vessels', () => {
     expect(sent).to.deep.equal([])
   })
 
+  it('never reports a target with the own MMSI under another context', async () => {
+    const sent = await run({
+      'urn:mrn:imo:mmsi:123456789-copy': otherVessel('123456789', 'B', 'n2k.1')
+    })
+    expect(sent).to.deep.equal([])
+  })
+
   it('leaves out, without any setting, a vessel a plugin brought from the internet', async () => {
     const sent = await run({
       'urn:mrn:imo:mmsi:227006760': otherVessel('227006760', 'A', 'n2k.43'),

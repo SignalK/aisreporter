@@ -210,7 +210,7 @@ export function readTarget(
   if (node === null || typeof node !== 'object') return undefined
   const mmsi = leaf(node, 'mmsi')
   if (typeof mmsi !== 'string' || !MMSI_PATTERN.test(mmsi)) return undefined
-  const resolvedKind = kind ?? vesselKind(node)
+  const resolvedKind = targetKind(node, kind)
   if (resolvedKind === undefined) return undefined
   const navigation = (node as SkNode).navigation as SkNode | undefined
   const received = receivedPosition(navigation?.position, excluded)
@@ -243,16 +243,61 @@ export function readTarget(
 }
 
 // Class A and B come from the transponder class the AIS decoder recorded.
-// A vessel without one (or a base station, SAR aircraft) is not re-sent:
-// guessing the class would pick the wrong report type.
-function vesselKind(node: unknown): TargetKind | undefined {
+// A vessel without one (or a SAR aircraft) is not re-sent: guessing the
+// class would pick the wrong report type. Under atons an AIS decoder also
+// files base stations (NMEA 0183 message type 4, class BASE), which are
+// not aids to navigation, so an aid needs the class ATON.
+function targetKind(
+  node: unknown,
+  kind: TargetKind | undefined
+): TargetKind | undefined {
   const aisClass = str(node, 'sensors.ais.class')
+  if (kind === 'ATON') return aisClass === 'ATON' ? 'ATON' : undefined
   if (aisClass === 'A' || aisClass === 'B') return aisClass
   return undefined
 }
 
-function sogKn(node: unknown): number {
-  const sog = num(node, 'navigation.speedOverGround')
+// The value a path holds from one source: that source's own entry when
+// several set the path, else the leaf when that source set it last. A
+// value only another source gave (signalk-p2p also sets speed and course
+// of vessels the receiver hears) reads as not available.
+function fromSource(
+  node: unknown,
+  path: string,
+  source: string | undefined
+): unknown {
+  let current: unknown = node
+  for (const key of path.split('.')) {
+    if (current === null || typeof current !== 'object') return undefined
+    current = (current as SkNode)[key]
+  }
+  if (current === null || typeof current !== 'object') return undefined
+  const entry = current as SkNode
+  const values = entry.values
+  let value: unknown
+  if (source !== undefined && values !== null && typeof values === 'object') {
+    const own = (values as SkNode)[source]
+    value =
+      own !== null && typeof own === 'object'
+        ? (own as SkNode).value
+        : undefined
+  } else if (
+    source === undefined ||
+    entry.$source === undefined ||
+    entry.$source === source
+  ) {
+    value = entry.value
+  }
+  return value === null ? undefined : value
+}
+
+function sourcedNum(target: Target, path: string): number | undefined {
+  const value = fromSource(target.node, path, target.source)
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function sogKn(target: Target): number {
+  const sog = sourcedNum(target, 'navigation.speedOverGround')
   if (sog === undefined) return AIS_SOG_NOT_AVAILABLE_KN
   return clamp(sog * 1.9438444924574, 0, AIS_SOG_MAX_KN)
 }
@@ -261,13 +306,13 @@ function normalizedDeg(rad: number): number {
   return ((((rad * 180) / Math.PI) % 360) + 360) % 360
 }
 
-function cogDeg(node: unknown): number {
-  const cog = num(node, 'navigation.courseOverGroundTrue')
+function cogDeg(target: Target): number {
+  const cog = sourcedNum(target, 'navigation.courseOverGroundTrue')
   return cog === undefined ? AIS_COG_NOT_AVAILABLE_DEG : normalizedDeg(cog)
 }
 
-function headingDeg(node: unknown): number {
-  const heading = num(node, 'navigation.headingTrue')
+function headingDeg(target: Target): number {
+  const heading = sourcedNum(target, 'navigation.headingTrue')
   return heading === undefined
     ? AIS_HEADING_NOT_AVAILABLE
     : normalizedDeg(heading)
@@ -284,24 +329,24 @@ export function rotField(rateOfTurnRadPerSec: number | undefined): number {
   return degPerMin < 0 ? -magnitude : magnitude
 }
 
-function navStatus(node: unknown): number {
-  const state = str(node, 'navigation.state')
+function navStatus(target: Target): number {
+  const value = fromSource(target.node, 'navigation.state', target.source)
+  const state = typeof value === 'string' && value !== '' ? value : undefined
   return state === undefined
     ? AIS_NAVSTATUS_DEFAULT
     : (NAV_STATUS[state] ?? AIS_NAVSTATUS_DEFAULT)
 }
 
 export function positionReport(target: Target): string[] {
-  const { node } = target
   if (target.kind === 'ATON') return atonReport(target)
   const common = {
     repeat: 0,
     mmsi: target.mmsi,
     lat: target.latitude,
     lon: target.longitude,
-    sog: sogKn(node),
-    cog: cogDeg(node),
-    hdg: headingDeg(node),
+    sog: sogKn(target),
+    cog: cogDeg(target),
+    hdg: headingDeg(target),
     accuracy: 0
   }
   const encoded =
@@ -309,8 +354,8 @@ export function positionReport(target: Target): string[] {
       ? new AisEncode({
           ...common,
           aistype: 1,
-          navstatus: navStatus(node),
-          rot: rotField(num(node, 'navigation.rateOfTurn'))
+          navstatus: navStatus(target),
+          rot: rotField(sourcedNum(target, 'navigation.rateOfTurn'))
         })
       : new AisEncode({ ...common, aistype: 18 })
   return [encoded.nmea]

@@ -182,6 +182,51 @@ describe('other vessels: reading targets', () => {
     expect(readTarget(vessel, undefined, all)).to.equal(undefined)
   })
 
+  it('reads an aid to navigation from PGN 129041, never a base station', () => {
+    const atonFrom = (aisClass: string, pgn?: number, sentence?: string) => ({
+      mmsi: '992271234',
+      sensors: { ais: { class: { value: aisClass } } },
+      navigation: {
+        position: {
+          value: { latitude: -22.48, longitude: 166.47 },
+          $source: 'n2k.43',
+          timestamp: NOW,
+          ...(pgn === undefined ? {} : { pgn }),
+          ...(sentence === undefined ? {} : { sentence })
+        }
+      }
+    })
+    expect(readTarget(atonFrom('ATON', 129041), 'ATON')).to.include({
+      kind: 'ATON'
+    })
+    // NMEA 0183 files a type 4 base station under atons with class BASE.
+    expect(readTarget(atonFrom('BASE', undefined, 'VDM'), 'ATON')).to.equal(
+      undefined
+    )
+    // An aid to navigation is never read as a vessel, nor a vessel as one.
+    expect(readTarget(atonFrom('ATON', 129041), undefined)).to.equal(undefined)
+    expect(readTarget(classA(), 'ATON')).to.equal(undefined)
+  })
+
+  it('takes speed, course and status only from the source of the position', () => {
+    const vessel = classA() as any
+    vessel.navigation.speedOverGround = {
+      value: 10,
+      $source: 'signalk-p2p.XX',
+      values: {
+        'signalk-p2p.XX': { value: 10 },
+        'n2k.43': { value: 5, pgn: 129038 }
+      }
+    }
+    vessel.navigation.courseOverGroundTrue = {
+      value: 1,
+      $source: 'signalk-p2p.XX'
+    }
+    const decoded = decode(positionReport(readTarget(vessel, undefined)!))
+    expect(decoded.sog).to.be.closeTo(9.7, 0.1)
+    expect(decoded.cog).to.equal(360)
+  })
+
   it('matches a $source to its connection id, dots in the id included', () => {
     expect(fromConnection('n2k.43', 'n2k')).to.equal(true)
     expect(fromConnection('aishub', 'aishub')).to.equal(true)
@@ -258,6 +303,7 @@ describe('other vessels: encoding', () => {
       mmsi: '992271234',
       name: 'Amedee',
       atonType: { value: { id: 3, name: 'Fixed light' } },
+      sensors: { ais: { class: { value: 'ATON' } } },
       navigation: {
         position: {
           value: { latitude: -22.48, longitude: 166.47 },
