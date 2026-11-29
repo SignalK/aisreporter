@@ -1255,7 +1255,7 @@ describe('aisreporter initial + schema state', () => {
       error: () => undefined,
       debug: () => undefined
     })
-    const schema = plugin.schema()
+    const schema = plugin.schema
     expect(schema.type).to.equal('object')
 
     const eps = schema.properties.endpoints
@@ -2124,15 +2124,6 @@ describe('aisreporter other vessels', () => {
       ),
       node('503123456', 'B', ts)
     )
-    await t.sent()
-    await t.done()
-    expect(t.h.received).to.deep.equal([])
-  })
-
-  it('ignores the reports of an excluded connection', async () => {
-    const t = await harness({ othervesselsexcludedconnections: ['n2k'] })
-    const ts = now()
-    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
     await t.sent()
     await t.done()
     expect(t.h.received).to.deep.equal([])

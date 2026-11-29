@@ -40,8 +40,6 @@ export interface Target {
   // course, heading, rate of turn and status, or an aid's flags.
   message: Readonly<Record<string, unknown>>
   node: SkNode
-  // Connection ids whose AIS data is never read.
-  excluded: ReadonlySet<string>
 }
 
 // The paths whose values a position report's message also carries, which
@@ -165,18 +163,6 @@ function str(node: unknown, path: string): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Whether a Signal K $source ("n2k.43", "ttyUSB0.AI") comes from the
-// connection with the given id.
-export function fromConnection(
-  source: string | undefined,
-  connection: string
-): boolean {
-  return (
-    source !== undefined &&
-    (source === connection || source.startsWith(connection + '.'))
-  )
-}
-
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
@@ -194,16 +180,6 @@ function isAisMessage(
     (typeof message.pgn === 'number' && pgns.has(message.pgn)) ||
     message.sentence === AIS_RECEIVED_SENTENCE
   )
-}
-
-function isExcluded(
-  source: string | undefined,
-  excluded: ReadonlySet<string>
-): boolean {
-  for (const id of excluded) {
-    if (fromConnection(source, id)) return true
-  }
-  return false
 }
 
 function validPosition(
@@ -226,32 +202,29 @@ function validPosition(
   return { latitude, longitude }
 }
 
-// Whether a delta update came in as an AIS position message over a
-// connection not excluded.
-export function isReceivedReport(
-  update: { source?: unknown; $source?: unknown },
-  excluded: ReadonlySet<string>
-): boolean {
+// Whether a delta update came in as an AIS position message: one the own
+// receiver heard.
+export function isReceivedReport(update: {
+  source?: unknown
+  $source?: unknown
+}): boolean {
   const source = update.source as
-    { label?: unknown; pgn?: unknown; sentence?: unknown } | undefined
+    { pgn?: unknown; sentence?: unknown } | undefined
   if (source === undefined || source === null) return false
-  if (!isAisMessage(source, AIS_POSITION_PGNS)) return false
-  if (typeof update.$source !== 'string') return false
-  return !(
-    (typeof source.label === 'string' && excluded.has(source.label)) ||
-    isExcluded(update.$source, excluded)
+  return (
+    isAisMessage(source, AIS_POSITION_PGNS) &&
+    typeof update.$source === 'string'
   )
 }
 
 // The position report a delta update carries, when it came in as an AIS
-// message over a connection not excluded.
+// message.
 export function positionReportOf(
   context: string,
   update: { source?: unknown; $source?: unknown; timestamp?: unknown },
-  value: unknown,
-  excluded: ReadonlySet<string>
+  value: unknown
 ): Report | undefined {
-  if (!isReceivedReport(update, excluded)) return undefined
+  if (!isReceivedReport(update)) return undefined
   if (typeof update.$source !== 'string') return undefined
   if (typeof update.timestamp !== 'string') return undefined
   const position = validPosition(value)
@@ -270,7 +243,6 @@ export function readTarget(
   node: unknown,
   kind: TargetKind | undefined,
   report: Report,
-  excluded: ReadonlySet<string> = new Set(),
   message: Readonly<Record<string, unknown>> = {}
 ): Target | undefined {
   if (node === null || typeof node !== 'object') return undefined
@@ -283,8 +255,7 @@ export function readTarget(
     longitude: report.longitude,
     report,
     message,
-    node: node as SkNode,
-    excluded
+    node: node as SkNode
   }
   const resolvedKind = targetKind(target, kind)
   if (resolvedKind === undefined) return undefined
@@ -363,16 +334,14 @@ function fromReport(target: Target, path: string): unknown {
   return value === null ? undefined : value
 }
 
-// The newest value that came in as an AIS message over a connection not
-// excluded: static data, which a target sends less often than its
-// position. Name, call sign and IMO number are kept without their source
+// The newest value that came in as an AIS message: static data, which a
+// target sends less often than its position. Name, call sign and IMO number are kept without their source
 // in the data model and are read as they are.
 function fromReceiver(target: Target, path: string): unknown {
   let newest: { value: unknown; at: number } | undefined
   for (const candidate of entriesAt(target.node, path)) {
     if (candidate.value === undefined) continue
     if (!isAisMessage(candidate.entry, AIS_PGNS)) continue
-    if (isExcluded(candidate.source, target.excluded)) continue
     const at =
       typeof candidate.entry.timestamp === 'string'
         ? Date.parse(candidate.entry.timestamp)

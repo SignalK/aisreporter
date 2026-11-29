@@ -387,7 +387,7 @@ const createPlugin = function (app: ServerAPI) {
     name: 'Ais Reporter',
     description:
       "Plugin that reports self's position, and the AIS targets it receives, periodically to Marine Traffic and/or AISHub via UDP AIS messages",
-    schema: () => ({
+    schema: {
       type: 'object',
       properties: {
         endpoints: {
@@ -437,48 +437,16 @@ const createPlugin = function (app: ServerAPI) {
             'Also report the other vessels and aids to navigation received by your own AIS',
           default: true
         },
-        othervesselsexcludedconnections: {
-          type: 'array',
-          title:
-            "Ignore other vessels' reports from these connections. Only targets received as AIS messages are reported, never those a plugin adds; pick a connection here only if it brings AIS from the internet.",
-          items: connectionItems(),
-          uniqueItems: true,
-          default: []
-        },
         othervesselsstaticupdaterate: {
           type: 'number',
           title: 'Other vessels: Static Update Rate (s)',
           default: 360
         }
       }
-    })
+    }
   }
 
   return plugin
-
-  // The connections the server has data from (an NMEA 2000 or NMEA 0183
-  // connection records its type in the sources tree; a plugin's source
-  // does not), to pick from in the plugin settings. A connection saved
-  // earlier stays on the list while it is not delivering data.
-  function connectionItems(): Record<string, unknown> {
-    const ids = new Set<string>()
-    const sources = app.getPath?.('sources') as unknown
-    if (sources !== null && typeof sources === 'object') {
-      for (const [id, source] of Object.entries(sources)) {
-        const type = (source as { type?: unknown } | null)?.type
-        if (type === 'NMEA2000' || type === 'NMEA0183') ids.add(id)
-      }
-    }
-    const options = app.readPluginOptions?.() as
-      { configuration?: Record<string, unknown> } | undefined
-    const saved = options?.configuration?.othervesselsexcludedconnections
-    if (Array.isArray(saved)) {
-      for (const id of saved) if (typeof id === 'string' && id) ids.add(id)
-    }
-    return ids.size > 0
-      ? { type: 'string', title: 'Connection', enum: [...ids].sort() }
-      : { type: 'string', title: 'Connection id' }
-  }
 
   function startOtherVessels(ownMmsi: string, cfg: Record<string, any>) {
     const endpoints: Endpoint[] = cfg.endpoints
@@ -487,13 +455,6 @@ const createPlugin = function (app: ServerAPI) {
     const staticRateSec = sanitizeRateSeconds(
       cfg.othervesselsstaticupdaterate,
       360
-    )
-    const excluded = new Set<string>(
-      Array.isArray(cfg.othervesselsexcludedconnections)
-        ? cfg.othervesselsexcludedconnections.filter(
-            (id: unknown): id is string => typeof id === 'string' && id !== ''
-          )
-        : []
     )
     const selfContext = 'vessels.' + app.selfId
     const run = otherRun
@@ -528,7 +489,6 @@ const createPlugin = function (app: ServerAPI) {
         app.getPath(report.context),
         kindOf(report.context),
         report,
-        excluded,
         message
       )
       if (target === undefined || target.mmsi === ownMmsi) return
@@ -586,18 +546,13 @@ const createPlugin = function (app: ServerAPI) {
       if (typeof context !== 'string' || context === selfContext) return
       for (const update of delta.updates ?? []) {
         if (!('values' in update)) continue
-        if (!isReceivedReport(update, excluded)) continue
+        if (!isReceivedReport(update)) continue
         const key = messageKey(context, update)
         if (key === undefined) continue
         for (const pathValue of update.values) {
           const entry = pending.get(key) ?? { message: {} }
           if (pathValue.path === 'navigation.position') {
-            entry.report = positionReportOf(
-              context,
-              update,
-              pathValue.value,
-              excluded
-            )
+            entry.report = positionReportOf(context, update, pathValue.value)
           } else {
             entry.message[pathValue.path] = pathValue.value
           }
@@ -638,8 +593,7 @@ const createPlugin = function (app: ServerAPI) {
         const target = readTarget(
           app.getPath(sent.report.context),
           sent.kind === 'ATON' ? 'ATON' : undefined,
-          sent.report,
-          excluded
+          sent.report
         )
         if (target !== undefined && target.mmsi === mmsi) {
           send(staticReport(target))
