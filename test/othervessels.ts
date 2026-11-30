@@ -457,6 +457,12 @@ describe('other vessels: encoding', () => {
     expect(partB.mothership).to.equal('000000000')
   })
 
+  it('rounds the draught to the nearest tenth of a metre', () => {
+    const vessel = classA()
+    vessel.design.draft.value.current = 14.499999999999998
+    expect(decode(staticReport(targetOf(vessel)!)).draught).to.equal(14.5)
+  })
+
   it('caps speed, draught and dimensions at the largest value their fields hold', () => {
     const vessel = classA() as any
     vessel.navigation.speedOverGround.value = 200

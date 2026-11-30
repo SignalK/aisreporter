@@ -590,7 +590,10 @@ export function staticReport(target: Target): string[] {
       cargo: shipType ?? 0,
       ...dims,
       ...voyageEta,
-      draught: draft === undefined ? 0 : clamp(draft, 0, AIS_DRAUGHT_MAX_M),
+      draught:
+        draft === undefined
+          ? 0
+          : forEncoder(clamp(draft, 0, AIS_DRAUGHT_MAX_M), 10),
       destination
     })
     return fragment(encoded.nmea)
