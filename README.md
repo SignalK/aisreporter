@@ -15,17 +15,27 @@ does **not** require a real AIS receiver or transceiver.
 
 If your boat has an AIS receiver, the plugin also reports the vessels
 and aids to navigation it receives, so your boat contributes them to
-the aggregators like a receiving station. This is what makes an AIS on
-NMEA 2000 usable for that: the aggregators take NMEA 0183 AIS
-sentences, and the plugin encodes them from the Signal K data model
-the same way as the own vessel's, class A as types 1 and 5, class B as
-types 18 and 24, aids to navigation as type 21. Each position report is
-passed on as it comes in, at the pace the target sends it; static data
-goes out with a target's first report and then at the static rate.
+the aggregators like a receiving station. NMEA 0183 AIS sentences go
+out as they came in, every message type with all its fields. AIS that
+comes over NMEA 2000 is encoded from the Signal K data model the same
+way as the own vessel's: class A as types 1 and 5, class B as types 18
+and 24, aids to navigation as type 21. This is what makes an AIS on
+NMEA 2000 usable for that, as the aggregators take NMEA 0183 sentences.
+Each report is passed on as it comes in, at the pace the target sends
+it; encoded static data goes out with a target's first report and then
+at the static rate. A position report heard twice, by two receivers or
+by one transponder over both NMEA 2000 and NMEA 0183, goes out once.
+Reports older than three minutes are left out: a sentence by the time
+in its tag block, an encoded report by its timestamp. A recorded log
+played back may carry neither, so switch _Also report the other
+vessels_ off while you play one back.
 
-If you already forward your receiver's AIS to the same aggregators,
-for example with `ais-forwarder`, switch one of them off (here: _Also
-report the other vessels_) so they do not get every report twice.
+This replaces `ais-forwarder`. While `ais-forwarder` or another plugin
+that forwards the received AIS is enabled, the plugin's status asks you
+to switch it off, or the aggregators get every report twice. When a
+setup saved before _Also report the other vessels_ existed starts, the
+plugin keeps the option off and writes that into its settings; a new
+setup has it on.
 
 Aggregators accept only data from your own receiver, so the plugin
 reports only targets whose position came in as an AIS message: NMEA
@@ -33,9 +43,9 @@ reports only targets whose position came in as an AIS message: NMEA
 sentence. Targets that a plugin adds, such as the vessels
 `signalk-p2p` brings from the internet, are left out without any
 setting. If one of your connections itself brings AIS from the
-internet, switch _Also report the other vessels_ off. Speed, course and
-heading come from the same message as the position, and
-static data from AIS messages, except name, call sign and IMO number,
+internet, switch _Also report the other vessels_ off. An encoded
+report takes speed, course and heading from the same message as the
+position, and static data from AIS messages, except name, call sign and IMO number,
 which Signal K keeps without their source.
 
 ## Installation
@@ -68,15 +78,15 @@ with Node `>=22`.
 
 ### Options
 
-| Key                            | Default | Meaning                                                                                                |
-| ------------------------------ | ------- | ------------------------------------------------------------------------------------------------------ |
-| `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                          |
-| `updaterate`                   | `60` s  | Position report interval (debounced).                                                                  |
-| `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                              |
-| `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked). |
-| `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                            |
-| `othervessels`                 | `true`  | Also report the other vessels and aids to navigation your own AIS receives.                            |
-| `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                              |
+| Key                            | Default | Meaning                                                                                                              |
+| ------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------- |
+| `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                                        |
+| `updaterate`                   | `60` s  | Position report interval (debounced).                                                                                |
+| `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                                            |
+| `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked).               |
+| `lastpositonupdaterate`        | `180` s | Interval of the last-known-position resend.                                                                          |
+| `othervessels`                 | `true`  | Also report the other vessels and aids to navigation your own AIS receives. Off for a setup saved before it existed. |
+| `othervesselsstaticupdaterate` | `360` s | Static report interval for other vessels.                                                                            |
 
 The static info written into AIS messages is read from these Signal K
 paths, in addition to the vessel MMSI and name:

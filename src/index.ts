@@ -35,6 +35,7 @@ import {
   type Report,
   type TargetKind
 } from './othervessels'
+import { receivedSentence, type ReceivedSentence } from './sentences'
 
 // Some GPS / chartplotter sources emit (0, 0) as a sentinel when they
 // have no fix (e.g. while powering down), and Signal K has no explicit
@@ -59,10 +60,37 @@ const STATIC_MAX_STALE_MS = 10 * 60 * 1000
 // values on subscribe, or a log played back, is not what the receiver
 // hears now.
 const MAX_REPORT_AGE_MS = 3 * 60 * 1000
-// The same report heard twice within this time, as by two receivers on
-// the bus or one transponder over both NMEA 2000 and NMEA 0183, goes out
-// once: two reports that encode the same are the same.
-const DUPLICATE_WINDOW_MS = 2 * 1000
+// A station sends a position report at most every two seconds: a second
+// report of an MMSI within this time is one transmission heard twice, as
+// by two receivers, or one transponder over both NMEA 2000 and NMEA 0183.
+// It goes out once.
+const SAME_TRANSMISSION_MS = 1000
+// Plugins that forward the received AIS too: running alongside the other
+// vessels' reports, they would send every report a second time.
+const AIS_FORWARDERS: ReadonlySet<string> = new Set([
+  'ais-forwarder',
+  'ais-forwarder-peafy',
+  'ais-n2k-to-0183-forwarder',
+  'signalk-ais-forwarder'
+])
+// When to look for them again: at the server's start, the plugins that start
+// later are not listed yet, and the user may switch one off at any time.
+const FORWARDER_RECHECK_MS = 60 * 1000
+const FORWARDER_CHECK_MS = 10 * 60 * 1000
+// The sentences of one message come in back to back: a message not whole
+// within this time lost one.
+const FRAGMENT_WAIT_MS = 2 * 1000
+// The server emits each NMEA 0183 sentence it receives under this event,
+// before parsing it, on app.signalk as on app. The plugin's copy of app
+// does not bind removeListener, so a listener there would outlive a stop.
+const SENTENCE_EVENT = 'nmea0183'
+interface SentenceEvents {
+  on(event: typeof SENTENCE_EVENT, listener: (line: unknown) => void): unknown
+  removeListener(
+    event: typeof SENTENCE_EVENT,
+    listener: (line: unknown) => void
+  ): unknown
+}
 // How often the record of reported targets is pruned, apart from the
 // static timer, which may run seldom.
 const PRUNE_INTERVAL_MS = 60 * 1000
@@ -186,21 +214,21 @@ const createPlugin = function (app: ServerAPI) {
   // missing mmsi or an outdated server.
   let lastStartError: string | undefined
   let otherStaticTimer: NodeJS.Timeout | undefined
+  let forwarderTimer: NodeJS.Timeout | undefined
+  let forwarderRecheck: NodeJS.Timeout | undefined
   let otherUnsubscribes: Array<() => void> = []
   // Bumped on every stop, so a report deferred before it is dropped.
   let otherRun = 0
-  // Per MMSI: the report last sent and when, so a duplicate is not re-sent
-  // and only recently reported targets get static reports.
+  // Per MMSI: when its position last went out, either way.
+  const positionSentAt = new Map<string, number>()
+  // Per MMSI encoded from the data model: the report last sent and when,
+  // so only recently reported targets get static reports.
   const otherSent = new Map<
     string,
-    {
-      report: Report
-      kind: TargetKind
-      at: number
-      // The sentences sent within the duplicate window, each with when.
-      recent: Array<{ nmea: string; at: number }>
-    }
+    { report: Report; kind: TargetKind; at: number }
   >()
+  // The names of the enabled plugins that forward the received AIS too.
+  let parallelForwarders: string[] = []
 
   const plugin: Plugin & { started: boolean } = {
     start: function (props: any) {
@@ -327,7 +355,9 @@ const createPlugin = function (app: ServerAPI) {
 
       staticTimer = setInterval(sendStaticReport, staticRateSec * 1000)
 
-      if (cfg.othervessels !== false) {
+      // On in the schema for a new setup; off for one saved before the
+      // option existed, which may forward the received AIS another way.
+      if (cfg.othervessels === true) {
         startOtherVessels(mmsi, cfg)
       }
     },
@@ -352,7 +382,17 @@ const createPlugin = function (app: ServerAPI) {
         clearInterval(otherStaticTimer)
         otherStaticTimer = undefined
       }
+      if (forwarderTimer) {
+        clearInterval(forwarderTimer)
+        forwarderTimer = undefined
+      }
+      if (forwarderRecheck) {
+        clearTimeout(forwarderRecheck)
+        forwarderRecheck = undefined
+      }
+      positionSentAt.clear()
       otherSent.clear()
+      parallelForwarders = []
       // Without closing the UDP socket, the event loop stays alive after
       // the plugin stops. Matters for tests (mocha won't exit) and for any
       // host that may stop + restart the plugin many times.
@@ -375,12 +415,17 @@ const createPlugin = function (app: ServerAPI) {
       const own = `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
       const now = Date.now()
       let reported = 0
-      for (const sent of otherSent.values()) {
-        if (now - sent.at <= STATIC_MAX_STALE_MS) reported++
+      for (const at of positionSentAt.values()) {
+        if (now - at <= STATIC_MAX_STALE_MS) reported++
       }
-      return reported > 0
-        ? `${own} Other vessels: ${reported} reported in the last 10 minutes`
-        : own
+      const status =
+        reported > 0
+          ? `${own} Other vessels: ${reported} reported in the last 10 minutes`
+          : own
+      if (parallelForwarders.length === 0) return status
+      const names = parallelForwarders.join(' and ')
+      const verb = parallelForwarders.length > 1 ? 'forward' : 'forwards'
+      return `Switch off ${names}, which also ${verb} the received AIS, or the aggregators get every report twice. ${status}`
     },
     started: false,
     id: 'aisreporter',
@@ -475,7 +520,19 @@ const createPlugin = function (app: ServerAPI) {
       for (const [mmsi, sent] of otherSent) {
         if (now - sent.at > STATIC_MAX_STALE_MS) otherSent.delete(mmsi)
       }
+      for (const [mmsi, at] of positionSentAt) {
+        if (now - at > STATIC_MAX_STALE_MS) positionSentAt.delete(mmsi)
+      }
       prunedAt = now
+    }
+
+    const heardTwice = (mmsi: string, now: number) => {
+      const at = positionSentAt.get(mmsi)
+      if (at === undefined) return false
+      // A clock set back (a time sync at boot) makes the age negative: that
+      // report is not the same transmission.
+      const age = now - at
+      return age >= 0 && age < SAME_TRANSMISSION_MS
     }
 
     const forward = (
@@ -492,30 +549,117 @@ const createPlugin = function (app: ServerAPI) {
         message
       )
       if (target === undefined || target.mmsi === ownMmsi) return
-      const sentences = positionReport(target)
-      const nmea = sentences.join('\n')
+      if (heardTwice(target.mmsi, now)) return
       const last = otherSent.get(target.mmsi)
       // A target whose last report is older than the stale window counts
       // as new, whenever the record was last pruned.
       const known = last !== undefined && now - last.at <= STATIC_MAX_STALE_MS
-      const recent = known
-        ? last.recent.filter((sent) => {
-            // A clock set back (a time sync at boot) makes the age negative:
-            // such an entry is no longer within the window.
-            const age = now - sent.at
-            return age >= 0 && age < DUPLICATE_WINDOW_MS
-          })
-        : []
-      if (recent.some((sent) => sent.nmea === nmea)) return
-      send(sentences)
-      recent.push({ nmea, at: now })
-      otherSent.set(target.mmsi, {
-        report,
-        kind: target.kind,
-        at: now,
-        recent
-      })
+      send(positionReport(target))
+      positionSentAt.set(target.mmsi, now)
+      otherSent.set(target.mmsi, { report, kind: target.kind, at: now })
       if (!known) send(staticReport(target))
+    }
+
+    // A sentence comes before the server parses it into the data model, so
+    // a report forwarded as it is never goes out encoded as well. Encoding
+    // remains for what a connection does not emit as a sentence.
+    const passOn = (sentence: ReceivedSentence) => {
+      const now = Date.now()
+      if (
+        sentence.receivedAt !== undefined &&
+        !(now - sentence.receivedAt <= MAX_REPORT_AGE_MS)
+      ) {
+        return false
+      }
+      if (sentence.mmsi === undefined) return true
+      if (sentence.mmsi === ownMmsi) return false
+      if (!sentence.position) return true
+      if (heardTwice(sentence.mmsi, now)) return false
+      positionSentAt.set(sentence.mmsi, now)
+      return true
+    }
+    // A message in several sentences is held until all of them came in
+    // order, then goes out whole or not at all, as its first one decides. A
+    // message with a sentence lost or damaged never goes out in part, nor
+    // joined with another's.
+    const groups = new Map<
+      string,
+      { sentences: ReceivedSentence[]; count: number; at: number }
+    >()
+    const collect = (sentence: ReceivedSentence) => {
+      const fragment = sentence.fragment
+      if (fragment === undefined) return [sentence]
+      const now = Date.now()
+      for (const [group, held] of groups) {
+        // A clock set back makes the age negative.
+        const age = now - held.at
+        if (age < 0 || age > FRAGMENT_WAIT_MS) groups.delete(group)
+      }
+      const held = groups.get(fragment.group)
+      const index = fragment.number - 1
+      // The same sentence again, over a second connection.
+      if (held?.sentences[index]?.nmea === sentence.nmea) return undefined
+      if (fragment.number === 1 && held === undefined) {
+        groups.set(fragment.group, {
+          sentences: [sentence],
+          count: fragment.count,
+          at: now
+        })
+        return undefined
+      }
+      // Two messages on one id, a gap, or another count: neither goes out.
+      if (
+        held === undefined ||
+        held.sentences.length !== index ||
+        held.count !== fragment.count
+      ) {
+        groups.delete(fragment.group)
+        return undefined
+      }
+      held.sentences.push(sentence)
+      if (held.sentences.length < held.count) return undefined
+      groups.delete(fragment.group)
+      return held.sentences
+    }
+    const onSentence = (line: unknown) => {
+      if (run !== otherRun || typeof line !== 'string') return
+      try {
+        const sentence = receivedSentence(line)
+        if (sentence === undefined) return
+        const message = collect(sentence)
+        if (message !== undefined && passOn(message[0]!)) {
+          send(message.map((part) => part.nmea))
+        }
+      } catch (err) {
+        // Thrown into the server's NMEA 0183 stream, it would keep the
+        // sentence from being parsed.
+        error(`other vessels: ${String(err)}`)
+      }
+    }
+    const events = (app as unknown as { signalk: SentenceEvents }).signalk
+    events.on(SENTENCE_EVENT, onSentence)
+    otherUnsubscribes.push(() =>
+      events.removeListener(SENTENCE_EVENT, onSentence)
+    )
+
+    // Older servers have no feature discovery.
+    if (typeof app.getFeatures === 'function') {
+      const checkForwarders = () => {
+        app
+          .getFeatures(true)
+          .then((features) => {
+            if (run !== otherRun) return
+            parallelForwarders = features.plugins
+              .filter((p) => AIS_FORWARDERS.has(p.id))
+              .map((p) => p.name)
+          })
+          .catch((err: unknown) => {
+            error(`other vessels: feature discovery failed: ${String(err)}`)
+          })
+      }
+      checkForwarders()
+      forwarderRecheck = setTimeout(checkForwarders, FORWARDER_RECHECK_MS)
+      forwarderTimer = setInterval(checkForwarders, FORWARDER_CHECK_MS)
     }
 
     // A message's values reach the subscription one path at a time, all
@@ -696,7 +840,8 @@ const createPlugin = function (app: ServerAPI) {
   }
 }
 
-// Merge legacy typo'd keys into the corrected ones. New key always wins
+// Merge legacy typo'd keys into the corrected ones, and set the other
+// vessels' option for a setup saved before it existed. New key always wins
 // if both are set; legacy keys are kept on the returned object so a
 // failed persistent-migration doesn't break the running start() call.
 // When the server exposes app.savePluginOptions we also rewrite the
@@ -714,6 +859,17 @@ function migrateLegacyKeys(
       migrated = true
     }
   }
+  // A setup that reports to endpoints, saved before the other vessels'
+  // option existed, keeps it off. Written down, the settings form shows it
+  // off too, where it would fill in the schema's default.
+  if (
+    merged.othervessels === undefined &&
+    Array.isArray(merged.endpoints) &&
+    merged.endpoints.length > 0
+  ) {
+    merged.othervessels = false
+    migrated = true
+  }
   if (!Array.isArray(merged.endpoints)) {
     merged.endpoints = []
   }
@@ -728,9 +884,7 @@ function migrateLegacyKeys(
           `aisreporter: legacy-key migration save failed (ignored): ${err.message}`
         )
       } else {
-        debug(
-          'aisreporter: migrated legacy config keys (lastpositon* -> lastposition*)'
-        )
+        debug('aisreporter: migrated the settings to the current keys')
       }
     })
   }
