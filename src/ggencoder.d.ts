@@ -10,8 +10,28 @@ declare module 'ggencoder' {
     lat?: number | undefined
     cog?: number | undefined
     hdg?: number | undefined
-    cargo?: string | undefined
+    cargo?: string | number | undefined
     shipname?: string | undefined
+    navstatus?: number
+    rot?: number
+    imo?: number
+    callsign?: string | undefined
+    dimA?: number | string
+    dimB?: number | string
+    dimC?: number | string
+    dimD?: number | string
+    etaMo?: number
+    etaDay?: number
+    etaHr?: number
+    etaMin?: number
+    draught?: number
+    destination?: string | undefined
+    aid_type?: number
+    atonname?: string | undefined
+    virtual_aid?: number
+    off_position?: number
+    raim?: number
+    assigned?: number
   }
 
   export class AisEncode {

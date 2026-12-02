@@ -15,16 +15,32 @@
 
 import { expect } from 'chai'
 import * as dgram from 'dgram'
+import { EventEmitter } from 'events'
+import { withChecksum } from './helpers/nmea'
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const createPlugin = require('../src/index')
 
+interface Subscription {
+  context: string
+  paths: string[]
+  sourcePolicy: unknown
+  callback: (delta: unknown) => void
+  active: boolean
+}
+
 interface Harness {
   app: any
   selfPathValues: Record<string, unknown>
+  pathValues: Record<string, unknown>
+  subscriptions: Subscription[]
   savedOptions: Array<Record<string, unknown>>
   received: Buffer[]
   port: number
+  // app.signalk, where the server emits the NMEA 0183 sentences it receives.
+  bus: EventEmitter
+  // The enabled plugins feature discovery lists.
+  enabledPlugins: Array<{ id: string; name: string }>
   close: () => Promise<void>
 }
 
@@ -46,10 +62,51 @@ async function createHarness(): Promise<Harness> {
 
   const selfPathValues: Record<string, unknown> = { mmsi: '123456789' }
   const savedOptions: Array<Record<string, unknown>> = []
+  const pathValues: Record<string, unknown> = {}
+  const subscriptions: Subscription[] = []
+  const bus = new EventEmitter()
+  const enabledPlugins: Array<{ id: string; name: string }> = []
 
   const app = {
+    selfId: 'urn:mrn:imo:mmsi:123456789',
+    signalk: bus,
+    getFeatures: async () => ({
+      apis: [],
+      plugins: enabledPlugins.map((p) => ({
+        ...p,
+        version: '1.0.0',
+        enabled: true
+      }))
+    }),
+    subscriptionmanager: {
+      subscribe(
+        command: {
+          context: string
+          subscribe: Array<{ path: string }>
+          sourcePolicy?: unknown
+        },
+        unsubscribes: Array<() => void>,
+        _error: unknown,
+        callback: (delta: unknown) => void
+      ) {
+        const subscription = {
+          context: command.context,
+          paths: command.subscribe.map((row) => row.path),
+          sourcePolicy: command.sourcePolicy,
+          callback,
+          active: true
+        }
+        subscriptions.push(subscription)
+        unsubscribes.push(() => {
+          subscription.active = false
+        })
+      }
+    },
     getSelfPath(key: string) {
       return selfPathValues[key]
+    },
+    getPath(key: string) {
+      return pathValues[key]
     },
     savePluginOptions(
       opts: Record<string, unknown>,
@@ -65,9 +122,13 @@ async function createHarness(): Promise<Harness> {
   return {
     app,
     selfPathValues,
+    pathValues,
+    subscriptions,
     savedOptions,
     received,
     port,
+    bus,
+    enabledPlugins,
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => resolve())
@@ -1132,6 +1193,7 @@ describe('aisreporter — legacy config-key migration', () => {
     const persisted = h.savedOptions[0]!
     expect(persisted.lastpositionupdate).to.equal(true)
     expect(persisted.lastpositionupdaterate).to.equal(180)
+    expect(persisted.othervessels).to.equal(false)
     // Legacy keys stripped from the persisted payload.
     expect(persisted).to.not.have.property('lastpositonupdate')
     expect(persisted).to.not.have.property('lastpositonupdaterate')
@@ -1145,7 +1207,8 @@ describe('aisreporter — legacy config-key migration', () => {
       updaterate: 999,
       staticupdaterate: 999,
       lastpositionupdate: true,
-      lastpositionupdaterate: 180
+      lastpositionupdaterate: 180,
+      othervessels: false
     })
     plugin.stop()
     await h.close()
@@ -1708,5 +1771,877 @@ describe('aisreporter plugin falls through its defensive branches', () => {
     expect(plugin.statusMessage()).to.equal(
       'Last sent messages: position  Static part 0:  Static part 1: '
     )
+  })
+})
+
+describe('aisreporter other vessels', () => {
+  const NMEA2000 = (pgn: number) => ({
+    label: 'n2k',
+    type: 'NMEA2000',
+    pgn,
+    src: '43'
+  })
+  const VDM = { label: 'ttyUSB0', type: 'NMEA0183', sentence: 'VDM' }
+
+  // A target's node as the server holds it: the class and static data
+  // stamped as received over NMEA 2000.
+  const node = (
+    mmsi: string,
+    aisClass: string,
+    timestamp: string,
+    extra: Record<string, unknown> = {}
+  ) => ({
+    mmsi,
+    sensors: {
+      ais: {
+        class: {
+          value: aisClass,
+          $source: 'n2k.43',
+          pgn: aisClass === 'A' ? 129038 : 129039,
+          timestamp
+        }
+      }
+    },
+    ...extra
+  })
+
+  interface Message {
+    context: string
+    source: unknown
+    $source?: string
+    timestamp: string
+    values: Record<string, unknown>
+  }
+
+  const message = (
+    context: string,
+    source: unknown,
+    timestamp: string,
+    values: Record<string, unknown> = {},
+    $source = 'n2k.43'
+  ): Message => ({
+    context,
+    source,
+    $source,
+    timestamp,
+    values: {
+      'navigation.position': { latitude: -22.3, longitude: 166.4 },
+      'navigation.speedOverGround': 5,
+      ...values
+    }
+  })
+
+  async function harness(
+    options: Record<string, unknown> = {},
+    setup: (h: Harness) => void = () => undefined
+  ) {
+    const h = await createHarness()
+    setup(h)
+    const plugin = createPlugin(h.app)
+    plugin.start({
+      endpoints: [{ ipaddress: '127.0.0.1', port: h.port }],
+      updaterate: 999,
+      staticupdaterate: 999,
+      othervessels: true,
+      othervesselsstaticupdaterate: 999,
+      ...options
+    })
+    // As the server does: one callback per path value, to the
+    // subscriptions of that context and path, then the model is stored.
+    const deliver = (m: Message, stored: unknown) => {
+      for (const [path, value] of Object.entries(m.values)) {
+        for (const subscription of h.subscriptions) {
+          const prefix = subscription.context.replace('.*', '.')
+          if (
+            subscription.active &&
+            m.context.startsWith(prefix) &&
+            subscription.paths.includes(path)
+          ) {
+            subscription.callback({
+              context: m.context,
+              updates: [
+                {
+                  source: m.source,
+                  $source: m.$source,
+                  timestamp: m.timestamp,
+                  values: [{ path, value }]
+                }
+              ]
+            })
+          }
+        }
+      }
+      h.pathValues[m.context] = stored
+    }
+    const decoded = () => {
+      const { AisDecode } = require('ggencoder')
+      const session = {}
+      return h.received
+        .map((b) => new AisDecode(b.toString().trim(), session))
+        .filter((d: any) => d.valid)
+    }
+    // Wait for the datagrams, bounded, instead of a fixed snapshot.
+    const sent = async (until: (d: any[]) => boolean = () => false) => {
+      const deadline = Date.now() + 500
+      await wait(20)
+      while (!until(decoded()) && Date.now() < deadline) await wait(10)
+      return decoded()
+    }
+    const done = async () => {
+      plugin.stop()
+      await h.close()
+    }
+    return { h, plugin, deliver, sent, done }
+  }
+
+  const A = 'vessels.urn:mrn:imo:mmsi:227006760'
+  const B = 'vessels.urn:mrn:imo:mmsi:503123456'
+  const now = () => new Date().toISOString()
+
+  it('subscribes to every source of positions and their messages, for vessels and atons', async () => {
+    const t = await harness()
+    await t.done()
+    expect(
+      t.h.subscriptions.map((s) => [s.context, s.sourcePolicy, s.paths[0]])
+    ).to.deep.equal([
+      ['vessels.*', 'all', 'navigation.position'],
+      ['atons.*', 'all', 'navigation.position']
+    ])
+    expect(t.h.subscriptions[0]!.paths).to.include('navigation.speedOverGround')
+    expect(t.h.subscriptions[1]!.paths).to.include('offPosition')
+  })
+
+  // The received sentences come from app.signalk, which is not part of the
+  // plugin API. A server without it must still get the own vessel's reports
+  // and the targets encoded from the data model.
+  it('still reports encoded targets when the server emits no NMEA 0183 sentences', async () => {
+    const errors: string[] = []
+    const t = await harness({}, (h) => {
+      delete (h.app as { signalk?: unknown }).signalk
+      h.app.error = (msg: string) => errors.push(msg)
+    })
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    const decoded = await t.sent((d) => d.length >= 1)
+    await t.done()
+    expect(decoded.map((d: any) => `${d.aistype}:${d.mmsi}`)).to.include(
+      '1:227006760'
+    )
+    expect(errors.some((msg) => msg.includes('NMEA 0183'))).to.equal(true)
+  })
+
+  it('forwards each class A and B report as it comes in, with the speed of its own message', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    t.deliver(
+      message(B, NMEA2000(129039), ts, { 'navigation.speedOverGround': 2 }),
+      node('503123456', 'B', ts)
+    )
+    const decoded = await t.sent((d) => d.length >= 2)
+    await t.done()
+    const positions = decoded.filter((d: any) => [1, 18].includes(d.aistype))
+    expect(positions.map((d: any) => `${d.aistype}:${d.mmsi}`)).to.deep.equal([
+      '1:227006760',
+      '18:503123456'
+    ])
+    expect(positions.map((d: any) => d.sog)).to.deep.equal([9.7, 3.9])
+  })
+
+  it('sends the first of two reports of a target in one turn, with its own speed', async () => {
+    const t = await harness()
+    const first = now()
+    const second = new Date(Date.now() + 1).toISOString()
+    t.deliver(
+      message(A, NMEA2000(129038), first),
+      node('227006760', 'A', first)
+    )
+    t.deliver(
+      message(A, NMEA2000(129038), second, {
+        'navigation.position': { latitude: -22.31, longitude: 166.4 },
+        'navigation.speedOverGround': 2
+      }),
+      node('227006760', 'A', second)
+    )
+    const decoded = await t.sent()
+    await t.done()
+    const speeds = decoded
+      .filter((d: any) => d.aistype === 1)
+      .map((d: any) => Math.round(d.sog * 10) / 10)
+    expect(speeds).to.deep.equal([9.7])
+  })
+
+  it('sends the same message once when it came over both NMEA 2000 and NMEA 0183', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(
+      message(A, NMEA2000(129038), ts, {
+        'navigation.position': { latitude: 48.3816333, longitude: 166.4 }
+      }),
+      node('227006760', 'A', ts)
+    )
+    t.deliver(
+      message(
+        A,
+        VDM,
+        ts,
+        {
+          'navigation.position': {
+            latitude: 48.38163333333333,
+            longitude: 166.4
+          },
+          'navigation.speedOverGround': 9.7 / 1.9438444924574
+        },
+        'ttyUSB0.AI'
+      ),
+      node('227006760', 'A', ts)
+    )
+    const decoded = await t.sent()
+    await t.done()
+    expect(decoded.filter((d: any) => d.aistype === 1)).to.have.length(1)
+  })
+
+  it('sends the first of two sources reporting a target at once, with its own speed', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    t.deliver(
+      message(
+        A,
+        VDM,
+        ts,
+        {
+          'navigation.position': { latitude: -22.31, longitude: 166.4 },
+          'navigation.speedOverGround': 2
+        },
+        'ttyUSB0.AI'
+      ),
+      node('227006760', 'A', ts)
+    )
+    const decoded = await t.sent()
+    await t.done()
+    const speeds = decoded
+      .filter((d: any) => d.aistype === 1)
+      .map((d: any) => Math.round(d.sog * 10) / 10)
+    expect(speeds).to.deep.equal([9.7])
+  })
+
+  it('sends static data again for a target heard after more than ten minutes', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    try {
+      const first = now()
+      t.deliver(
+        message(B, NMEA2000(129039), first),
+        node('503123456', 'B', first, { name: 'Moin' })
+      )
+      await t.sent((d) => d.some((x: any) => x.aistype === 24))
+      const offset = 11 * 60 * 1000
+      Date.now = () => realNow() + offset
+      const later = new Date(Date.now()).toISOString()
+      t.deliver(
+        message(B, NMEA2000(129039), later),
+        node('503123456', 'B', later, { name: 'Moin' })
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 24).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 24)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
+  it('sends one report of a target within a second, whatever it says', async () => {
+    const t = await harness()
+    const ts = (ms: number) => new Date(Date.now() + ms).toISOString()
+    const moored = { 'navigation.state': 'moored' }
+    const motoring = { 'navigation.state': 'motoring' }
+    t.deliver(
+      message(A, NMEA2000(129038), ts(0), moored),
+      node('227006760', 'A', ts(0))
+    )
+    t.deliver(
+      message(A, NMEA2000(129038), ts(1), motoring),
+      node('227006760', 'A', ts(1))
+    )
+    t.deliver(
+      message(A, NMEA2000(129038), ts(2), moored),
+      node('227006760', 'A', ts(2))
+    )
+    const decoded = await t.sent()
+    await t.done()
+    expect(
+      decoded.filter((d: any) => d.aistype === 1).map((d: any) => d.navstatus)
+    ).to.deep.equal([5])
+  })
+
+  it('sends static data for a target silent for ten minutes, whenever it was pruned', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    const at = (ms: number) => {
+      Date.now = () => realNow() + ms
+      return new Date(Date.now()).toISOString()
+    }
+    try {
+      const t0 = at(0)
+      t.deliver(
+        message(B, NMEA2000(129039), t0),
+        node('503123456', 'B', t0, { name: 'Moin' })
+      )
+      await t.sent((d) => d.some((x: any) => x.aistype === 24))
+      // Another target's report prunes just before B's record expires.
+      const t1 = at(9 * 60 * 1000 + 50 * 1000)
+      t.deliver(message(A, NMEA2000(129038), t1), node('227006760', 'A', t1))
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      // B heard again 20 s later: no prune runs before it.
+      const t2 = at(10 * 60 * 1000 + 10 * 1000)
+      t.deliver(
+        message(B, NMEA2000(129039), t2),
+        node('503123456', 'B', t2, { name: 'Moin' })
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 24).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 24)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
+  it('sends a report again after the clock was set back', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    try {
+      const ts = now()
+      t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      Date.now = () => realNow() - 60 * 60 * 1000
+      const earlier = new Date(Date.now()).toISOString()
+      t.deliver(
+        message(A, NMEA2000(129038), earlier),
+        node('227006760', 'A', earlier)
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 1).length >= 2
+      )
+      expect(decoded.filter((d: any) => d.aistype === 1)).to.have.length(2)
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
+  it('sends the next report of a target, also at the same position', async () => {
+    const t = await harness()
+    const realNow = Date.now
+    try {
+      const ts = now()
+      t.deliver(
+        message(A, NMEA2000(129038), ts, { 'navigation.state': 'moored' }),
+        node('227006760', 'A', ts)
+      )
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      Date.now = () => realNow() + 2000
+      const later = new Date(Date.now()).toISOString()
+      t.deliver(
+        message(A, NMEA2000(129038), later, {
+          'navigation.state': 'motoring'
+        }),
+        node('227006760', 'A', later)
+      )
+      const decoded = await t.sent(
+        (d) => d.filter((x: any) => x.aistype === 1).length >= 2
+      )
+      expect(
+        decoded.filter((d: any) => d.aistype === 1).map((d: any) => d.navstatus)
+      ).to.deep.equal([5, 0])
+    } finally {
+      Date.now = realNow
+      await t.done()
+    }
+  })
+
+  it('never reports the own vessel, nor the own MMSI under another context', async () => {
+    const t = await harness()
+    const ts = now()
+    const self = 'vessels.urn:mrn:imo:mmsi:123456789'
+    t.deliver(message(self, NMEA2000(129039), ts), node('123456789', 'B', ts))
+    const copy = 'vessels.urn:mrn:imo:mmsi:123456789-copy'
+    t.deliver(message(copy, NMEA2000(129039), ts), node('123456789', 'B', ts))
+    await t.sent()
+    await t.done()
+    expect(t.h.received).to.deep.equal([])
+  })
+
+  it('passes on no report older than three minutes, as a replay on subscribe', async () => {
+    const t = await harness()
+    const old = new Date(Date.now() - 4 * 60 * 1000).toISOString()
+    t.deliver(message(A, NMEA2000(129038), old), node('227006760', 'A', old))
+    await t.sent()
+    await t.done()
+    expect(t.h.received).to.deep.equal([])
+  })
+
+  it('leaves out, without any setting, a vessel a plugin brought from the internet', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(
+      message(
+        B,
+        { label: 'signalk-p2p', type: 'p2p' },
+        ts,
+        {},
+        'signalk-p2p.XX'
+      ),
+      node('503123456', 'B', ts)
+    )
+    await t.sent()
+    await t.done()
+    expect(t.h.received).to.deep.equal([])
+  })
+
+  it('reports nothing of other vessels when switched off or with no endpoint', async () => {
+    const off = await harness({ othervessels: false })
+    expect(off.h.bus.listenerCount('nmea0183')).to.equal(0)
+    await off.done()
+    expect(off.h.subscriptions).to.deep.equal([])
+    const nowhere = await harness({ endpoints: [] })
+    expect(nowhere.h.bus.listenerCount('nmea0183')).to.equal(0)
+    await nowhere.done()
+    expect(nowhere.h.subscriptions).to.deep.equal([])
+  })
+
+  it('drops a report still waiting when the plugin stops', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    t.plugin.stop()
+    await wait(40)
+    await t.h.close()
+    expect(t.h.received).to.deep.equal([])
+    expect(t.h.subscriptions.every((s) => !s.active)).to.equal(true)
+  })
+
+  it('drops a report deferred before a stop, also when the plugin starts again', async () => {
+    const t = await harness()
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    t.plugin.stop()
+    t.plugin.start({
+      endpoints: [{ ipaddress: '127.0.0.1', port: t.h.port }],
+      updaterate: 999,
+      staticupdaterate: 999,
+      othervessels: true,
+      othervesselsstaticupdaterate: 999
+    })
+    await t.sent()
+    await t.done()
+    expect(t.h.received).to.deep.equal([])
+  })
+
+  it('sends static data with the first report and on the static timer, and counts the target', async () => {
+    const t = await harness({ othervesselsstaticupdaterate: 0.03 })
+    const ts = now()
+    t.deliver(
+      message(B, NMEA2000(129039), ts),
+      node('503123456', 'B', ts, { name: 'Moin' })
+    )
+    const decoded = await t.sent(
+      (d) => d.filter((x: any) => x.aistype === 24).length >= 2
+    )
+    const status = t.plugin.statusMessage()
+    await t.done()
+    const statics = decoded.filter((d: any) => d.aistype === 24)
+    expect(statics.length).to.be.at.least(2)
+    expect(statics[0].shipname).to.equal('MOIN')
+    expect(status).to.contain(
+      'Other vessels: 1 reported in the last 10 minutes'
+    )
+  })
+
+  it('falls back to the default for an interval longer than setInterval takes', async () => {
+    const delays: number[] = []
+    const origSetInterval = global.setInterval
+    global.setInterval = ((fn: () => void, ms: number) => {
+      delays.push(ms)
+      return origSetInterval(fn, ms)
+    }) as typeof global.setInterval
+    let t: Awaited<ReturnType<typeof harness>>
+    try {
+      t = await harness({ othervesselsstaticupdaterate: 1e10 })
+    } finally {
+      global.setInterval = origSetInterval
+    }
+    try {
+      // The other vessels' static timer runs at its default of 360 s.
+      expect(delays).to.include(360 * 1000)
+      expect(delays.every((ms) => ms <= 2147483647)).to.equal(true)
+      const ts = now()
+      t.deliver(
+        message(B, NMEA2000(129039), ts),
+        node('503123456', 'B', ts, { name: 'Moin' })
+      )
+      const decoded = await t.sent()
+      // Only the first report's static data, no timer firing every 1 ms.
+      expect(decoded.filter((d: any) => d.aistype === 24)).to.have.length(1)
+    } finally {
+      await t.done()
+    }
+  })
+
+  it('is off, and written down as off, for a setup saved before the option existed', async () => {
+    const saved = await harness({ othervessels: undefined })
+    expect(saved.h.bus.listenerCount('nmea0183')).to.equal(0)
+    await saved.done()
+    expect(saved.h.subscriptions).to.deep.equal([])
+    expect(saved.h.savedOptions.map((o) => o.othervessels)).to.deep.equal([
+      false
+    ])
+    // Without endpoints it reports nowhere: the form keeps its default.
+    const unset = await harness({ othervessels: undefined, endpoints: [] })
+    await unset.done()
+    expect(unset.h.savedOptions).to.deep.equal([])
+  })
+
+  describe('NMEA 0183 AIS sentences', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { AisEncode } = require('ggencoder')
+    const classA = new AisEncode({
+      aistype: 1,
+      repeat: 0,
+      mmsi: '227006760',
+      lat: -22.3,
+      lon: 166.4,
+      sog: 9.7,
+      cog: 12,
+      hdg: 511,
+      navstatus: 0
+    }).nmea as string
+    const staticVoyage = [
+      '!AIVDM,2,1,3,B,55P5TL01VIaAL@7WKO@mBplU@<PDhh000000001S;AJ::4A80?4i@E53,0*3E',
+      '!AIVDM,2,2,3,B,1@0000000000000,2*55'
+    ]
+    const lines = (t: Awaited<ReturnType<typeof harness>>) =>
+      t.h.received.map((b) => b.toString().trim())
+
+    it('forwards each received sentence as it is, every fragment, without its tag block', async () => {
+      const t = await harness()
+      t.h.bus.emit('nmea0183', `\\s:rcv1*5A\\${classA}`)
+      for (const line of staticVoyage) t.h.bus.emit('nmea0183', line)
+      await t.sent((d) => d.length >= 2)
+      await t.done()
+      expect(lines(t)).to.deep.equal([classA, ...staticVoyage])
+    })
+
+    it('forwards no own vessel, no own MMSI and no other sentence', async () => {
+      const t = await harness()
+      const own = new AisEncode({
+        aistype: 1,
+        repeat: 0,
+        mmsi: '123456789',
+        lat: 1,
+        lon: 2,
+        sog: 0,
+        cog: 0,
+        hdg: 511,
+        navstatus: 0
+      }).nmea as string
+      t.h.bus.emit('nmea0183', own)
+      t.h.bus.emit('nmea0183', classA.replace('VDM', 'VDO'))
+      t.h.bus.emit(
+        'nmea0183',
+        '$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A'
+      )
+      await t.sent()
+      await t.done()
+      expect(t.h.received).to.deep.equal([])
+    })
+
+    it('forwards no message of the own MMSI in several sentences, and the next one again', async () => {
+      const t = await harness()
+      const own = new AisEncode({
+        aistype: 5,
+        repeat: 0,
+        mmsi: '123456789',
+        shipname: 'OWN SHIP',
+        callsign: 'OWN'
+      }).nmea as string
+      const payload = own.split(',')[5]!
+      const own1 = withChecksum(`AIVDM,2,1,7,A,${payload.slice(0, 40)},0`)
+      const own2 = withChecksum(`AIVDM,2,2,7,A,${payload.slice(40)},2`)
+      // Another receiver's report comes in between.
+      for (const line of [own1, classA, own2, ...staticVoyage, own1, own2]) {
+        t.h.bus.emit('nmea0183', line)
+      }
+      await t.sent((d) => d.length >= 2)
+      await t.done()
+      expect(lines(t)).to.deep.equal([classA, ...staticVoyage])
+    })
+
+    it('forwards no message in several sentences with one lost, damaged or late', async () => {
+      const t = await harness()
+      const [first, second] = staticVoyage as [string, string]
+      const realNow = Date.now
+      try {
+        // The first sentence lost.
+        t.h.bus.emit('nmea0183', second)
+        // The last sentence damaged.
+        t.h.bus.emit('nmea0183', first)
+        t.h.bus.emit('nmea0183', second.replace(/\*..$/, '*00'))
+        // The last sentence too late.
+        t.h.bus.emit('nmea0183', first)
+        Date.now = () => realNow() + 3000
+        t.h.bus.emit('nmea0183', second)
+      } finally {
+        Date.now = realNow
+      }
+      await t.sent()
+      await t.done()
+      expect(t.h.received).to.deep.equal([])
+    })
+
+    // A type 5 message of an MMSI split into sentences, on one id.
+    const split = (mmsi: string, name: string, sizes: number[]) => {
+      const nmea = new AisEncode({
+        aistype: 5,
+        repeat: 0,
+        mmsi,
+        shipname: name,
+        callsign: 'CALL'
+      }).nmea as string
+      const fields = nmea.split(',')
+      const payload = fields[5]!
+      const fill = fields[6]!.split('*')[0]
+      let start = 0
+      return sizes.map((size, i) => {
+        const part = payload.slice(start, start + size)
+        start += size
+        const last = i === sizes.length - 1
+        return withChecksum(
+          `AIVDM,${sizes.length},${i + 1},4,A,${part},${last ? fill : 0}`
+        )
+      })
+    }
+
+    it('joins no sentences of two messages on one id', async () => {
+      const t = await harness()
+      const [x1, x2] = split('227006760', 'XRAY', [40, 31])
+      const [y1, y2] = split('503123456', 'YANKEE', [40, 31])
+      const [, z2, z3] = split('244000000', 'ZULU', [25, 25, 21])
+      // Interleaved on one id; then a first sentence whose second was lost,
+      // followed by the rest of a message in three.
+      for (const line of [x1, y1, x2, y2, x1, z2, z3]) {
+        t.h.bus.emit('nmea0183', line!)
+      }
+      await t.sent()
+      await t.done()
+      expect(t.h.received).to.deep.equal([])
+    })
+
+    it('forwards a message in three sentences once when it came over two connections', async () => {
+      const t = await harness()
+      const parts = split('244000000', 'ZULU', [25, 25, 21])
+      for (const line of parts.flatMap((part) => [part, part])) {
+        t.h.bus.emit('nmea0183', line)
+      }
+      await t.sent((d) => d.length >= 1)
+      await t.done()
+      expect(lines(t)).to.deep.equal(parts)
+    })
+
+    it('lets a held sentence expire when the clock is set back', async () => {
+      const t = await harness()
+      const [x1, x2] = split('227006760', 'XRAY', [40, 31])
+      const realNow = Date.now
+      try {
+        t.h.bus.emit('nmea0183', x1!)
+        Date.now = () => realNow() - 60 * 60 * 1000
+        t.h.bus.emit('nmea0183', x2!)
+      } finally {
+        Date.now = realNow
+      }
+      await t.sent()
+      await t.done()
+      expect(t.h.received).to.deep.equal([])
+    })
+
+    it('forwards a message in several sentences once when it came over two connections', async () => {
+      const t = await harness()
+      const [first, second] = staticVoyage as [string, string]
+      for (const line of [first, first, second, second]) {
+        t.h.bus.emit('nmea0183', line)
+      }
+      await t.sent((d) => d.length >= 1)
+      await t.done()
+      expect(lines(t)).to.deep.equal(staticVoyage)
+    })
+
+    it('forwards no sentence older than three minutes by its tag block', async () => {
+      const t = await harness()
+      const seconds = (ms: number) => Math.floor(ms / 1000)
+      const classB = new AisEncode({
+        aistype: 18,
+        repeat: 0,
+        mmsi: '503123456',
+        lat: -22.2,
+        lon: 166.3,
+        sog: 3,
+        cog: 90,
+        hdg: 511
+      }).nmea as string
+      const old = seconds(Date.now() - 4 * 60 * 1000)
+      t.h.bus.emit('nmea0183', `\\c:${old}*00\\${classA}`)
+      t.h.bus.emit('nmea0183', `\\c:${seconds(Date.now())}*00\\${classB}`)
+      await t.sent((d) => d.length >= 1)
+      await t.done()
+      expect(lines(t)).to.deep.equal([classB])
+    })
+
+    it('sends a report that came as a sentence once, not encoded again from the data model', async () => {
+      const t = await harness()
+      const ts = now()
+      // The server emits the sentence before it parses it.
+      t.h.bus.emit('nmea0183', classA)
+      t.deliver(
+        message(A, VDM, ts, {}, 'ttyUSB0.AI'),
+        node('227006760', 'A', ts)
+      )
+      await t.sent()
+      await t.done()
+      expect(lines(t)).to.deep.equal([classA])
+    })
+
+    it('sends a transmission once that came over NMEA 2000 first', async () => {
+      const t = await harness()
+      const ts = now()
+      t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+      await t.sent((d) => d.some((x: any) => x.aistype === 1))
+      t.h.bus.emit('nmea0183', classA)
+      const decoded = await t.sent()
+      await t.done()
+      expect(decoded.filter((d: any) => d.aistype === 1)).to.have.length(1)
+      expect(lines(t)).to.not.include(classA)
+    })
+
+    it('counts a target forwarded as a sentence among the reported ones', async () => {
+      const t = await harness()
+      t.h.bus.emit('nmea0183', classA)
+      await t.sent((d) => d.length >= 1)
+      const status = t.plugin.statusMessage()
+      await t.done()
+      expect(status).to.contain(
+        'Other vessels: 1 reported in the last 10 minutes'
+      )
+    })
+
+    it('sends nothing after a stop, even if the listener stays', async () => {
+      const t = await harness({}, (h) => {
+        h.bus.removeListener = () => h.bus
+      })
+      t.plugin.stop()
+      t.plugin.start({
+        endpoints: [{ ipaddress: '127.0.0.1', port: t.h.port }],
+        updaterate: 999,
+        staticupdaterate: 999,
+        othervessels: false
+      })
+      t.h.bus.emit('nmea0183', classA)
+      await t.sent()
+      await t.done()
+      expect(t.h.received).to.deep.equal([])
+    })
+
+    it('takes a second report of an MMSI as new from one second on', async () => {
+      const t = await harness()
+      const realNow = Date.now
+      const start = realNow()
+      try {
+        Date.now = () => start
+        t.h.bus.emit('nmea0183', classA)
+        Date.now = () => start + 999
+        t.h.bus.emit('nmea0183', classA)
+        Date.now = () => start + 1000
+        t.h.bus.emit('nmea0183', classA)
+        Date.now = realNow
+        await t.sent((d) => d.length >= 2)
+        expect(lines(t)).to.deep.equal([classA, classA])
+      } finally {
+        Date.now = realNow
+        await t.done()
+      }
+    })
+
+    it('listens no more once stopped', async () => {
+      const t = await harness()
+      await t.done()
+      expect(t.h.bus.listenerCount('nmea0183')).to.equal(0)
+    })
+  })
+
+  it('asks to switch off an AIS forwarder that runs alongside', async () => {
+    const t = await harness({}, (h) => {
+      h.enabledPlugins.push(
+        { id: 'ais-forwarder', name: 'AIS Forwarder' },
+        { id: 'anchoralarm', name: 'Anchor Alarm' }
+      )
+    })
+    await wait(10)
+    const status = t.plugin.statusMessage()
+    await t.done()
+    expect(status).to.match(
+      /^Switch off AIS Forwarder, which also forwards the received AIS/
+    )
+    expect(t.plugin.statusMessage()).to.not.contain('Switch off')
+  })
+
+  it('looks for AIS forwarders again, as they start or stop', async () => {
+    const timers = new Map<number, () => void>()
+    const origSetInterval = global.setInterval
+    const origSetTimeout = global.setTimeout
+    global.setInterval = ((fn: () => void, ms: number) => {
+      timers.set(ms, fn)
+      return origSetInterval(fn, ms)
+    }) as typeof global.setInterval
+    global.setTimeout = ((fn: () => void, ms: number) => {
+      if (ms === 60 * 1000) timers.set(ms, fn)
+      return origSetTimeout(fn, ms)
+    }) as typeof global.setTimeout
+    let t: Awaited<ReturnType<typeof harness>>
+    try {
+      t = await harness()
+    } finally {
+      global.setInterval = origSetInterval
+      global.setTimeout = origSetTimeout
+    }
+    try {
+      await wait(10)
+      expect(t.plugin.statusMessage()).to.not.contain('Switch off')
+      t.h.enabledPlugins.push({
+        id: 'ais-n2k-to-0183-forwarder',
+        name: 'AIS N2K to 0183'
+      })
+      timers.get(60 * 1000)!()
+      await wait(10)
+      expect(t.plugin.statusMessage()).to.match(/^Switch off AIS N2K to 0183/)
+      t.h.enabledPlugins.length = 0
+      timers.get(10 * 60 * 1000)!()
+      await wait(10)
+      expect(t.plugin.statusMessage()).to.not.contain('Switch off')
+    } finally {
+      await t.done()
+    }
+  })
+
+  it('names no forwarder on a server without feature discovery', async () => {
+    const t = await harness({}, (h) => {
+      delete h.app.getFeatures
+    })
+    await wait(10)
+    const status = t.plugin.statusMessage()
+    await t.done()
+    expect(status).to.not.contain('Switch off')
   })
 })

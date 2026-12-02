@@ -15,7 +15,27 @@
 
 import { AisEncode } from 'ggencoder'
 import * as dgram from 'dgram'
-import type { Plugin, Position, ServerAPI } from '@signalk/server-api'
+import type {
+  Context,
+  Delta,
+  Path,
+  Plugin,
+  Position,
+  ServerAPI
+} from '@signalk/server-api'
+import {
+  ATON_MESSAGE_PATHS,
+  VESSEL_MESSAGE_PATHS,
+  isReceivedReport,
+  messageKey,
+  positionReport,
+  positionReportOf,
+  readTarget,
+  staticReport,
+  type Report,
+  type TargetKind
+} from './othervessels'
+import { receivedSentence, type ReceivedSentence } from './sentences'
 
 // Some GPS / chartplotter sources emit (0, 0) as a sentinel when they
 // have no fix (e.g. while powering down), and Signal K has no explicit
@@ -35,6 +55,48 @@ function isNullIsland(position: Position): boolean {
 // reports stop firing. An idle server without a GPS feed must not keep
 // pinging aggregators with ghost static data.
 const STATIC_MAX_STALE_MS = 10 * 60 * 1000
+
+// A position report older than this is not passed on: a replay of cached
+// values on subscribe, or a log played back, is not what the receiver
+// hears now.
+const MAX_REPORT_AGE_MS = 3 * 60 * 1000
+// A station sends a position report at most every two seconds: a second
+// report of an MMSI within this time is one transmission heard twice, as
+// by two receivers, or one transponder over both NMEA 2000 and NMEA 0183.
+// It goes out once.
+const SAME_TRANSMISSION_MS = 1000
+// Plugins that forward the received AIS too: running alongside the other
+// vessels' reports, they would send every report a second time.
+const AIS_FORWARDERS: ReadonlySet<string> = new Set([
+  'ais-forwarder',
+  'ais-forwarder-peafy',
+  'ais-n2k-to-0183-forwarder',
+  'signalk-ais-forwarder'
+])
+// When to look for them again: at the server's start, the plugins that start
+// later are not listed yet, and the user may switch one off at any time.
+const FORWARDER_RECHECK_MS = 60 * 1000
+const FORWARDER_CHECK_MS = 10 * 60 * 1000
+// The sentences of one message come in back to back: a message not whole
+// within this time lost one.
+const FRAGMENT_WAIT_MS = 2 * 1000
+// The server emits each NMEA 0183 sentence it receives under this event,
+// before parsing it, on app.signalk as on app. The plugin's copy of app
+// does not bind removeListener, so a listener there would outlive a stop.
+const SENTENCE_EVENT = 'nmea0183'
+interface SentenceEvents {
+  on(event: typeof SENTENCE_EVENT, listener: (line: unknown) => void): unknown
+  removeListener(
+    event: typeof SENTENCE_EVENT,
+    listener: (line: unknown) => void
+  ): unknown
+}
+// How often the record of reported targets is pruned, apart from the
+// static timer, which may run seldom.
+const PRUNE_INTERVAL_MS = 60 * 1000
+// setInterval takes at most a signed 32-bit delay in milliseconds; Node
+// runs a longer one after 1 ms.
+const MAX_TIMER_SECONDS = Math.floor(2147483647 / 1000)
 
 // AIS "not available" sentinels for a type-18 report's SOG and COG fields.
 // When Signal K lacks a value the plugin must send the spec sentinel:
@@ -70,7 +132,12 @@ const LEGACY_KEYS: Readonly<Record<string, string>> = {
 // pathologically tight setInterval that hammers aggregators. A 0 from
 // the schema is treated as "use default" rather than "send constantly".
 function sanitizeRateSeconds(value: unknown, defaultSeconds: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > MAX_TIMER_SECONDS
+  ) {
     return defaultSeconds
   }
   return value
@@ -146,6 +213,22 @@ const createPlugin = function (app: ServerAPI) {
   // with empty slots while the plugin is in fact disabled because of a
   // missing mmsi or an outdated server.
   let lastStartError: string | undefined
+  let otherStaticTimer: NodeJS.Timeout | undefined
+  let forwarderTimer: NodeJS.Timeout | undefined
+  let forwarderRecheck: NodeJS.Timeout | undefined
+  let otherUnsubscribes: Array<() => void> = []
+  // Bumped on every stop, so a report deferred before it is dropped.
+  let otherRun = 0
+  // Per MMSI: when its position last went out, either way.
+  const positionSentAt = new Map<string, number>()
+  // Per MMSI encoded from the data model: the report last sent and when,
+  // so only recently reported targets get static reports.
+  const otherSent = new Map<
+    string,
+    { report: Report; kind: TargetKind; at: number }
+  >()
+  // The names of the enabled plugins that forward the received AIS too.
+  let parallelForwarders: string[] = []
 
   const plugin: Plugin & { started: boolean } = {
     start: function (props: any) {
@@ -271,6 +354,12 @@ const createPlugin = function (app: ServerAPI) {
       }
 
       staticTimer = setInterval(sendStaticReport, staticRateSec * 1000)
+
+      // On in the schema for a new setup; off for one saved before the
+      // option existed, which may forward the received AIS another way.
+      if (cfg.othervessels === true) {
+        startOtherVessels(mmsi, cfg)
+      }
     },
 
     stop: function () {
@@ -286,6 +375,24 @@ const createPlugin = function (app: ServerAPI) {
         clearInterval(lastPositionTimer)
         lastPositionTimer = undefined
       }
+      otherUnsubscribes.forEach((unsubscribe) => unsubscribe())
+      otherUnsubscribes = []
+      otherRun++
+      if (otherStaticTimer) {
+        clearInterval(otherStaticTimer)
+        otherStaticTimer = undefined
+      }
+      if (forwarderTimer) {
+        clearInterval(forwarderTimer)
+        forwarderTimer = undefined
+      }
+      if (forwarderRecheck) {
+        clearTimeout(forwarderRecheck)
+        forwarderRecheck = undefined
+      }
+      positionSentAt.clear()
+      otherSent.clear()
+      parallelForwarders = []
       // Without closing the UDP socket, the event loop stays alive after
       // the plugin stops. Matters for tests (mocha won't exit) and for any
       // host that may stop + restart the plugin many times.
@@ -305,13 +412,26 @@ const createPlugin = function (app: ServerAPI) {
 
     statusMessage: function () {
       if (lastStartError !== undefined) return lastStartError
-      return `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
+      const own = `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
+      const now = Date.now()
+      let reported = 0
+      for (const at of positionSentAt.values()) {
+        if (now - at <= STATIC_MAX_STALE_MS) reported++
+      }
+      const status =
+        reported > 0
+          ? `${own} Other vessels: ${reported} reported in the last 10 minutes`
+          : own
+      if (parallelForwarders.length === 0) return status
+      const names = parallelForwarders.join(' and ')
+      const verb = parallelForwarders.length > 1 ? 'forward' : 'forwards'
+      return `Switch off ${names}, which also ${verb} the received AIS, or the aggregators get every report twice. ${status}`
     },
     started: false,
     id: 'aisreporter',
     name: 'Ais Reporter',
     description:
-      "Plugin that reports self's position periodically to Marine Traffic and/or AISHub via UDP AIS messages",
+      "Plugin that reports self's position, and the AIS targets it receives, periodically to Marine Traffic and/or AISHub via UDP AIS messages",
     schema: {
       type: 'object',
       properties: {
@@ -355,12 +475,290 @@ const createPlugin = function (app: ServerAPI) {
           title:
             'Keep sending last known position when position data is not updated',
           default: false
+        },
+        othervessels: {
+          type: 'boolean',
+          title:
+            'Also report the other vessels and aids to navigation received by your own AIS',
+          default: true
+        },
+        othervesselsstaticupdaterate: {
+          type: 'number',
+          title: 'Other vessels: Static Update Rate (s)',
+          default: 360
         }
       }
     }
   }
 
   return plugin
+
+  function startOtherVessels(ownMmsi: string, cfg: Record<string, any>) {
+    const endpoints: Endpoint[] = cfg.endpoints
+    // Nowhere to send to: nothing to subscribe to or to count as reported.
+    if (endpoints.length === 0) return
+    const staticRateSec = sanitizeRateSeconds(
+      cfg.othervesselsstaticupdaterate,
+      360
+    )
+    const selfContext = 'vessels.' + app.selfId
+    const run = otherRun
+    let prunedAt = Date.now()
+
+    const send = (messages: string[]) => {
+      for (const nmea of messages) {
+        endpoints.forEach((endpoint) => {
+          sendReportMsg(nmea, endpoint.ipaddress, endpoint.port)
+        })
+      }
+    }
+
+    const kindOf = (context: string): TargetKind | undefined =>
+      context.startsWith('atons.') ? 'ATON' : undefined
+
+    const prune = (now: number) => {
+      for (const [mmsi, sent] of otherSent) {
+        if (now - sent.at > STATIC_MAX_STALE_MS) otherSent.delete(mmsi)
+      }
+      for (const [mmsi, at] of positionSentAt) {
+        if (now - at > STATIC_MAX_STALE_MS) positionSentAt.delete(mmsi)
+      }
+      prunedAt = now
+    }
+
+    const heardTwice = (mmsi: string, now: number) => {
+      const at = positionSentAt.get(mmsi)
+      if (at === undefined) return false
+      // A clock set back (a time sync at boot) makes the age negative: that
+      // report is not the same transmission.
+      const age = now - at
+      return age >= 0 && age < SAME_TRANSMISSION_MS
+    }
+
+    const forward = (
+      report: Report,
+      message: Readonly<Record<string, unknown>>
+    ) => {
+      const now = Date.now()
+      const age = now - Date.parse(report.timestamp)
+      if (!(age <= MAX_REPORT_AGE_MS)) return
+      const target = readTarget(
+        app.getPath(report.context),
+        kindOf(report.context),
+        report,
+        message
+      )
+      if (target === undefined || target.mmsi === ownMmsi) return
+      if (heardTwice(target.mmsi, now)) return
+      const last = otherSent.get(target.mmsi)
+      // A target whose last report is older than the stale window counts
+      // as new, whenever the record was last pruned.
+      const known = last !== undefined && now - last.at <= STATIC_MAX_STALE_MS
+      send(positionReport(target))
+      positionSentAt.set(target.mmsi, now)
+      otherSent.set(target.mmsi, { report, kind: target.kind, at: now })
+      if (!known) send(staticReport(target))
+    }
+
+    // A sentence comes before the server parses it into the data model, so
+    // a report forwarded as it is never goes out encoded as well. Encoding
+    // remains for what a connection does not emit as a sentence.
+    const passOn = (sentence: ReceivedSentence) => {
+      const now = Date.now()
+      if (
+        sentence.receivedAt !== undefined &&
+        !(now - sentence.receivedAt <= MAX_REPORT_AGE_MS)
+      ) {
+        return false
+      }
+      if (sentence.mmsi === undefined) return true
+      if (sentence.mmsi === ownMmsi) return false
+      if (!sentence.position) return true
+      if (heardTwice(sentence.mmsi, now)) return false
+      positionSentAt.set(sentence.mmsi, now)
+      return true
+    }
+    // A message in several sentences is held until all of them came in
+    // order, then goes out whole or not at all, as its first one decides. A
+    // message with a sentence lost or damaged never goes out in part, nor
+    // joined with another's.
+    const groups = new Map<
+      string,
+      { sentences: ReceivedSentence[]; count: number; at: number }
+    >()
+    const collect = (sentence: ReceivedSentence) => {
+      const fragment = sentence.fragment
+      if (fragment === undefined) return [sentence]
+      const now = Date.now()
+      for (const [group, held] of groups) {
+        // A clock set back makes the age negative.
+        const age = now - held.at
+        if (age < 0 || age > FRAGMENT_WAIT_MS) groups.delete(group)
+      }
+      const held = groups.get(fragment.group)
+      const index = fragment.number - 1
+      // The same sentence again, over a second connection.
+      if (held?.sentences[index]?.nmea === sentence.nmea) return undefined
+      if (fragment.number === 1 && held === undefined) {
+        groups.set(fragment.group, {
+          sentences: [sentence],
+          count: fragment.count,
+          at: now
+        })
+        return undefined
+      }
+      // Two messages on one id, a gap, or another count: neither goes out.
+      if (
+        held === undefined ||
+        held.sentences.length !== index ||
+        held.count !== fragment.count
+      ) {
+        groups.delete(fragment.group)
+        return undefined
+      }
+      held.sentences.push(sentence)
+      if (held.sentences.length < held.count) return undefined
+      groups.delete(fragment.group)
+      return held.sentences
+    }
+    const onSentence = (line: unknown) => {
+      if (run !== otherRun || typeof line !== 'string') return
+      try {
+        const sentence = receivedSentence(line)
+        if (sentence === undefined) return
+        const message = collect(sentence)
+        if (message !== undefined && passOn(message[0]!)) {
+          send(message.map((part) => part.nmea))
+        }
+      } catch (err) {
+        // Thrown into the server's NMEA 0183 stream, it would keep the
+        // sentence from being parsed.
+        error(`other vessels: ${String(err)}`)
+      }
+    }
+    // app.signalk is not part of the plugin API. Without it, sentences are
+    // not passed on as they are, and every target is encoded from the data
+    // model instead.
+    const events = (app as unknown as { signalk?: SentenceEvents }).signalk
+    if (events && typeof events.on === 'function') {
+      events.on(SENTENCE_EVENT, onSentence)
+      otherUnsubscribes.push(() =>
+        events.removeListener(SENTENCE_EVENT, onSentence)
+      )
+    } else {
+      error(
+        'other vessels: this server does not emit the NMEA 0183 sentences it receives; reporting targets encoded from the data model only'
+      )
+    }
+
+    // Older servers have no feature discovery.
+    if (typeof app.getFeatures === 'function') {
+      const checkForwarders = () => {
+        app
+          .getFeatures(true)
+          .then((features) => {
+            if (run !== otherRun) return
+            parallelForwarders = features.plugins
+              .filter((p) => AIS_FORWARDERS.has(p.id))
+              .map((p) => p.name)
+          })
+          .catch((err: unknown) => {
+            error(`other vessels: feature discovery failed: ${String(err)}`)
+          })
+      }
+      checkForwarders()
+      forwarderRecheck = setTimeout(checkForwarders, FORWARDER_RECHECK_MS)
+      forwarderTimer = setInterval(checkForwarders, FORWARDER_CHECK_MS)
+    }
+
+    // A message's values reach the subscription one path at a time, all
+    // within one turn of the event loop, before the server stores them:
+    // collect them by message, then send each position report with the
+    // other values its own message carried.
+    const pending = new Map<
+      string,
+      { report?: Report; message: Record<string, unknown> }
+    >()
+    let flushScheduled = false
+    const flush = () => {
+      flushScheduled = false
+      const messages = [...pending.values()]
+      pending.clear()
+      if (run !== otherRun) return
+      try {
+        // Pruned first, so a target heard again after a long silence gets
+        // its static data with its first report, as a new one.
+        const now = Date.now()
+        if (now - prunedAt > PRUNE_INTERVAL_MS) prune(now)
+        for (const { report, message } of messages) {
+          if (report !== undefined) forward(report, message)
+        }
+      } catch (err) {
+        // Deferred out of the server's guarded callback: an exception here
+        // would otherwise go uncaught.
+        error(`other vessels: ${String(err)}`)
+      }
+    }
+    const onDelta = (delta: Delta) => {
+      const context = delta.context
+      if (typeof context !== 'string' || context === selfContext) return
+      for (const update of delta.updates ?? []) {
+        if (!('values' in update)) continue
+        if (!isReceivedReport(update)) continue
+        const key = messageKey(context, update)
+        if (key === undefined) continue
+        for (const pathValue of update.values) {
+          const entry = pending.get(key) ?? { message: {} }
+          if (pathValue.path === 'navigation.position') {
+            entry.report = positionReportOf(context, update, pathValue.value)
+          } else {
+            entry.message[pathValue.path] = pathValue.value
+          }
+          pending.set(key, entry)
+        }
+      }
+      if (!flushScheduled && pending.size > 0) {
+        flushScheduled = true
+        setImmediate(flush)
+      }
+    }
+    for (const [context, paths] of [
+      ['vessels.*', VESSEL_MESSAGE_PATHS],
+      ['atons.*', ATON_MESSAGE_PATHS]
+    ] as const) {
+      app.subscriptionmanager.subscribe(
+        {
+          context: context as Context,
+          subscribe: ['navigation.position', ...paths].map((path) => ({
+            path: path as Path,
+            policy: 'instant' as const
+          })),
+          // Every receiver's report, not only the preferred source's.
+          sourcePolicy: 'all'
+        },
+        otherUnsubscribes,
+        (err) => error(`other vessels subscription: ${String(err)}`),
+        onDelta
+      )
+    }
+
+    // Static reports only for targets whose position went out recently, as
+    // for the own vessel.
+    otherStaticTimer = setInterval(() => {
+      const now = Date.now()
+      prune(now)
+      for (const [mmsi, sent] of otherSent) {
+        const target = readTarget(
+          app.getPath(sent.report.context),
+          sent.kind === 'ATON' ? 'ATON' : undefined,
+          sent.report
+        )
+        if (target !== undefined && target.mmsi === mmsi) {
+          send(staticReport(target))
+        }
+      }
+    }, staticRateSec * 1000)
+  }
 
   function sendReportMsg(msg: string, ip: string, port: number): void {
     debug(ip + ':' + port + ' ' + msg)
@@ -451,7 +849,8 @@ const createPlugin = function (app: ServerAPI) {
   }
 }
 
-// Merge legacy typo'd keys into the corrected ones. New key always wins
+// Merge legacy typo'd keys into the corrected ones, and set the other
+// vessels' option for a setup saved before it existed. New key always wins
 // if both are set; legacy keys are kept on the returned object so a
 // failed persistent-migration doesn't break the running start() call.
 // When the server exposes app.savePluginOptions we also rewrite the
@@ -469,6 +868,17 @@ function migrateLegacyKeys(
       migrated = true
     }
   }
+  // A setup that reports to endpoints, saved before the other vessels'
+  // option existed, keeps it off. Written down, the settings form shows it
+  // off too, where it would fill in the schema's default.
+  if (
+    merged.othervessels === undefined &&
+    Array.isArray(merged.endpoints) &&
+    merged.endpoints.length > 0
+  ) {
+    merged.othervessels = false
+    migrated = true
+  }
   if (!Array.isArray(merged.endpoints)) {
     merged.endpoints = []
   }
@@ -483,9 +893,7 @@ function migrateLegacyKeys(
           `aisreporter: legacy-key migration save failed (ignored): ${err.message}`
         )
       } else {
-        debug(
-          'aisreporter: migrated legacy config keys (lastpositon* -> lastposition*)'
-        )
+        debug('aisreporter: migrated the settings to the current keys')
       }
     })
   }
