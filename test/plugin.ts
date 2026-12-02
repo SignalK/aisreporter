@@ -1911,6 +1911,25 @@ describe('aisreporter other vessels', () => {
     expect(t.h.subscriptions[1]!.paths).to.include('offPosition')
   })
 
+  // The received sentences come from app.signalk, which is not part of the
+  // plugin API. A server without it must still get the own vessel's reports
+  // and the targets encoded from the data model.
+  it('still reports encoded targets when the server emits no NMEA 0183 sentences', async () => {
+    const errors: string[] = []
+    const t = await harness({}, (h) => {
+      delete (h.app as { signalk?: unknown }).signalk
+      h.app.error = (msg: string) => errors.push(msg)
+    })
+    const ts = now()
+    t.deliver(message(A, NMEA2000(129038), ts), node('227006760', 'A', ts))
+    const decoded = await t.sent((d) => d.length >= 1)
+    await t.done()
+    expect(decoded.map((d: any) => `${d.aistype}:${d.mmsi}`)).to.include(
+      '1:227006760'
+    )
+    expect(errors.some((msg) => msg.includes('NMEA 0183'))).to.equal(true)
+  })
+
   it('forwards each class A and B report as it comes in, with the speed of its own message', async () => {
     const t = await harness()
     const ts = now()

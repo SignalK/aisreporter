@@ -636,11 +636,20 @@ const createPlugin = function (app: ServerAPI) {
         error(`other vessels: ${String(err)}`)
       }
     }
-    const events = (app as unknown as { signalk: SentenceEvents }).signalk
-    events.on(SENTENCE_EVENT, onSentence)
-    otherUnsubscribes.push(() =>
-      events.removeListener(SENTENCE_EVENT, onSentence)
-    )
+    // app.signalk is not part of the plugin API. Without it, sentences are
+    // not passed on as they are, and every target is encoded from the data
+    // model instead.
+    const events = (app as unknown as { signalk?: SentenceEvents }).signalk
+    if (events && typeof events.on === 'function') {
+      events.on(SENTENCE_EVENT, onSentence)
+      otherUnsubscribes.push(() =>
+        events.removeListener(SENTENCE_EVENT, onSentence)
+      )
+    } else {
+      error(
+        'other vessels: this server does not emit the NMEA 0183 sentences it receives; reporting targets encoded from the data model only'
+      )
+    }
 
     // Older servers have no feature discovery.
     if (typeof app.getFeatures === 'function') {
