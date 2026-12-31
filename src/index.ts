@@ -35,6 +35,7 @@ import {
   type Report,
   type TargetKind
 } from './othervessels'
+import { AddressBook } from './addresses'
 import { receivedSentence, type ReceivedSentence } from './sentences'
 
 // Some GPS / chartplotter sources emit (0, 0) as a sentinel when they
@@ -201,6 +202,7 @@ const createPlugin = function (app: ServerAPI) {
     })
 
   let udpSocket: dgram.Socket | undefined
+  let addresses: AddressBook | undefined
   let dynamicTimer: NodeJS.Timeout | undefined
   let staticTimer: NodeJS.Timeout | undefined
   let lastPositionTimer: NodeJS.Timeout | undefined
@@ -270,6 +272,16 @@ const createPlugin = function (app: ServerAPI) {
       // semantics, which are timer-driven (one report per updaterate).
       let lastEmittedLat: number | undefined
       let lastEmittedLon: number | undefined
+      addresses = new AddressBook(
+        (cfg.endpoints as Endpoint[]).map((endpoint) => endpoint.ipaddress),
+        error,
+        () => {
+          // That endpoint got none of the reports so far. Without this, a
+          // boat lying still would stay unreported there.
+          lastEmittedLat = lastEmittedLon = undefined
+          firstDynamicSeen = false
+        }
+      )
       const tick = () => {
         const position = selfValue<Position>(app, 'navigation.position.value')
         if (position === undefined || isNullIsland(position)) return
@@ -400,6 +412,8 @@ const createPlugin = function (app: ServerAPI) {
         udpSocket.close()
         udpSocket = undefined
       }
+      addresses?.close()
+      addresses = undefined
       // Reset per-run state so a subsequent start() on the same factory
       // instance starts from a clean slate.
       lastDynamicAt = undefined
@@ -444,7 +458,7 @@ const createPlugin = function (app: ServerAPI) {
             properties: {
               ipaddress: {
                 type: 'string',
-                title: 'UDP endpoint IP address',
+                title: 'UDP endpoint IP address or host name',
                 default: '0.0.0.0'
               },
               port: {
@@ -762,8 +776,9 @@ const createPlugin = function (app: ServerAPI) {
 
   function sendReportMsg(msg: string, ip: string, port: number): void {
     debug(ip + ':' + port + ' ' + msg)
-    if (udpSocket) {
-      udpSocket.send(msg + '\n', 0, msg.length + 1, port, ip, (err) => {
+    const address = addresses?.addressOf(ip)
+    if (udpSocket && address !== undefined) {
+      udpSocket.send(msg + '\n', 0, msg.length + 1, port, address, (err) => {
         if (err) {
           error(
             `aisreporter: send to ${ip}:${port} failed: ${

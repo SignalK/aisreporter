@@ -345,6 +345,51 @@ describe('aisreporter start/stop lifecycle', () => {
     expect(h2.received.length).to.be.at.least(1)
   })
 
+  it('sends to an endpoint given by its host name', async () => {
+    const h = await createHarness()
+    const plugin = createPlugin(h.app)
+    plugin.start({
+      endpoints: [{ ipaddress: 'localhost', port: h.port }],
+      updaterate: 0.02,
+      staticupdaterate: 999
+    })
+    await pushPositionInputs(h)
+    await wait(80)
+    plugin.stop()
+    await h.close()
+    expect(h.received.length).to.be.at.least(1)
+  })
+
+  it('reports a boat lying still once the host name of its endpoint is found', async () => {
+    const h = await createHarness()
+    const plugin = createPlugin(h.app)
+    const dns = require('dns')
+    const lookup = dns.lookup
+    let answer: ((err: null, address: string) => void) | undefined
+    // Sockets look their addresses up here, too, so only this name waits.
+    dns.lookup = (host: string, ...rest: any[]) => {
+      if (host !== 'feed.test') return lookup(host, ...rest)
+      answer = rest[rest.length - 1]
+    }
+    try {
+      plugin.start({
+        endpoints: [{ ipaddress: 'feed.test', port: h.port }],
+        updaterate: 0.01,
+        staticupdaterate: 999
+      })
+      await pushPositionInputs(h)
+      await wait(40)
+      expect(h.received.length).to.equal(0)
+      answer!(null, '127.0.0.1')
+      await wait(40)
+    } finally {
+      dns.lookup = lookup
+      plugin.stop()
+      await h.close()
+    }
+    expect(h.received.length).to.equal(1)
+  })
+
   it('restarts cleanly after stop() on the same instance: per-run state (firstDynamicSeen, lastMessages) is reset', async () => {
     const h = await createHarness()
     h.selfPathValues['name'] = 'Reboot'
@@ -1730,13 +1775,11 @@ describe('aisreporter plugin falls through its defensive branches', () => {
     const h = await createHarness()
     const errors: string[] = []
     h.app.error = (m: string) => errors.push(m)
-    // '999.999.999.999' isn't a valid IPv4 literal so dgram.send falls
-    // back to a DNS lookup, which fails ENOTFOUND on the send callback.
-    // This exercises the error-formatting code path with a deterministic
-    // failure that doesn't depend on real network state.
+    // A socket without SO_BROADCAST may not send to the broadcast address:
+    // a failure on the send callback that doesn't depend on the network.
     const plugin = createPlugin(h.app)
     plugin.start({
-      endpoints: [{ ipaddress: '999.999.999.999', port: 12345 }],
+      endpoints: [{ ipaddress: '255.255.255.255', port: 12345 }],
       updaterate: 0.01,
       staticupdaterate: 999
     })
@@ -1745,7 +1788,7 @@ describe('aisreporter plugin falls through its defensive branches', () => {
     plugin.stop()
     await h.close()
     expect(
-      errors.some((m) => m.includes('send to 999.999.999.999:12345 failed:'))
+      errors.some((m) => m.includes('send to 255.255.255.255:12345 failed:'))
     ).to.equal(true)
   })
 
