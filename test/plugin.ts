@@ -402,6 +402,53 @@ describe('aisreporter start/stop lifecycle', () => {
     expect(msg).to.include('Static part 0:')
     expect(msg).to.include('Static part 1:')
   })
+
+  it('reports the own vessel only to the endpoints that take it', async () => {
+    const all = await createHarness()
+    const received = await createHarness()
+    all.selfPathValues['name'] = 'Partly'
+    const plugin = createPlugin(all.app)
+    plugin.start({
+      endpoints: [
+        { ipaddress: '127.0.0.1', port: all.port },
+        { ipaddress: '127.0.0.1', port: received.port, ownvessel: false }
+      ],
+      updaterate: 0.01,
+      staticupdaterate: 0.02,
+      lastpositionupdate: true,
+      lastpositionupdaterate: 0.02,
+      othervessels: true
+    })
+    await pushPositionInputs(all)
+    await wait(80)
+    expect(received.received.length).to.equal(0)
+    const sentence = withChecksum('AIVDM,1,1,,A,13u?etPv2;0n:dDPwUM1U1Cb069D,0')
+    all.bus.emit('nmea0183', sentence)
+    await wait(30)
+    plugin.stop()
+    await Promise.all([all.close(), received.close()])
+    // Position, both static parts and the last known position again.
+    expect(all.received.length).to.be.at.least(4)
+    expect(received.received.map((m) => m.toString().trim())).to.deep.equal([
+      sentence
+    ])
+  })
+
+  it('says so in the status when no endpoint takes the own vessel', async () => {
+    const h = await createHarness()
+    const plugin = createPlugin(h.app)
+    plugin.start({
+      endpoints: [{ ipaddress: '127.0.0.1', port: h.port, ownvessel: false }],
+      updaterate: 0.01,
+      staticupdaterate: 999
+    })
+    await pushPositionInputs(h)
+    await wait(40)
+    expect(plugin.statusMessage()).to.equal('Own vessel: not reported.')
+    plugin.stop()
+    await h.close()
+    expect(h.received.length).to.equal(0)
+  })
 })
 
 describe('aisreporter AIS field encoding', () => {

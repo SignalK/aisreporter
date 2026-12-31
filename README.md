@@ -81,6 +81,7 @@ with Node `>=22`.
 | Key                            | Default | Meaning                                                                                                              |
 | ------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------- |
 | `endpoints`                    | `[]`    | List of `{ipaddress, port}` UDP destinations.                                                                        |
+| `endpoints[].ownvessel`        | `true`  | Report the own vessel to this endpoint. Off sends it only what the own AIS receives.                                 |
 | `updaterate`                   | `60` s  | Position report interval (debounced).                                                                                |
 | `staticupdaterate`             | `360` s | Static info (name, dimensions, callsign) report interval.                                                            |
 | `lastpositonupdate`            | `false` | Keep resending the last known position while position data isn't changing (e.g. GPS off while docked).               |
@@ -105,6 +106,13 @@ the plugin can do anything useful. Request one from:
 
 - [MarineTraffic — My Stations](https://www.marinetraffic.com/en/users/my_account/stations/index)
 - [AISHub — Join Us](https://www.aishub.net/join-us)
+
+[Open Waters AIS](https://openwaters.io/ais/contribute/) needs no
+registration: send to `udp.ais.openwaters.io`, port `10110`.
+
+The plugin generates the own vessel's reports itself, from Signal K data.
+AISHub and Open Waters AIS take only reports that an AIS receiver heard
+over the air, so switch _Report my own vessel here_ off for them.
 
 Other receivers that accept plain UDP AIS frames (e.g. a local
 OpenCPN) also work.
