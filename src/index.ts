@@ -162,7 +162,11 @@ function sanitizeEndpoints(
       )
       continue
     }
-    const candidate = ep as { ipaddress?: unknown; port?: unknown }
+    const candidate = ep as {
+      ipaddress?: unknown
+      port?: unknown
+      ownvessel?: unknown
+    }
     if (
       typeof candidate.ipaddress !== 'string' ||
       candidate.ipaddress.length === 0 ||
@@ -184,7 +188,12 @@ function sanitizeEndpoints(
       )
       continue
     }
-    result.push({ ipaddress: candidate.ipaddress, port: candidate.port })
+    result.push({
+      ipaddress: candidate.ipaddress,
+      port: candidate.port,
+      // On for a setup saved before the option existed.
+      ownvessel: candidate.ownvessel !== false
+    })
   }
   return result
 }
@@ -210,6 +219,8 @@ const createPlugin = function (app: ServerAPI) {
   let lastMsgNmea: string
   let lastDynamicAt: number | undefined
   let firstDynamicSeen = false
+  // No endpoint takes the own vessel.
+  let ownVesselOff = false
   // Surfaces a misconfigured/disabled state through statusMessage() so
   // the SignalK admin UI doesn't silently show "Last sent messages: ..."
   // with empty slots while the plugin is in fact disabled because of a
@@ -255,6 +266,10 @@ const createPlugin = function (app: ServerAPI) {
 
       const cfg = migrateLegacyKeys(props, app, debug)
       cfg.endpoints = sanitizeEndpoints(cfg.endpoints, error)
+      const ownEndpoints = (cfg.endpoints as Endpoint[]).filter(
+        (endpoint) => endpoint.ownvessel
+      )
+      ownVesselOff = cfg.endpoints.length > 0 && ownEndpoints.length === 0
       const updateRateSec = sanitizeRateSeconds(cfg.updaterate, 60)
       const staticRateSec = sanitizeRateSeconds(cfg.staticupdaterate, 360)
       const lastPositionRateSec = sanitizeRateSeconds(
@@ -283,6 +298,7 @@ const createPlugin = function (app: ServerAPI) {
         }
       )
       const tick = () => {
+        if (ownVesselOff) return
         const position = selfValue<Position>(app, 'navigation.position.value')
         if (position === undefined || isNullIsland(position)) return
         // Skip when lat/lon haven't moved since the previous emission.
@@ -310,7 +326,7 @@ const createPlugin = function (app: ServerAPI) {
           head
         ).nmea
         lastMessages[0] = new Date().toISOString() + ':' + nmea
-        cfg.endpoints.forEach((endpoint: Endpoint) => {
+        ownEndpoints.forEach((endpoint) => {
           sendReportMsg(nmea, endpoint.ipaddress, endpoint.port)
         })
         lastMsgNmea = nmea
@@ -346,7 +362,7 @@ const createPlugin = function (app: ServerAPI) {
       const sendLastPositionReport = function () {
         lastMessages[0] =
           'last known ' + new Date().toISOString() + ':' + lastMsgNmea
-        cfg.endpoints.forEach((endpoint: Endpoint) => {
+        ownEndpoints.forEach((endpoint) => {
           sendReportMsg(lastMsgNmea, endpoint.ipaddress, endpoint.port)
         })
       }
@@ -360,8 +376,8 @@ const createPlugin = function (app: ServerAPI) {
         }
         const info = getStaticInfo()
         if (Object.keys(info).length) {
-          sendStaticPartZero(info, mmsi, cfg.endpoints)
-          sendStaticPartOne(info, mmsi, cfg.endpoints)
+          sendStaticPartZero(info, mmsi, ownEndpoints)
+          sendStaticPartOne(info, mmsi, ownEndpoints)
         }
       }
 
@@ -422,11 +438,14 @@ const createPlugin = function (app: ServerAPI) {
       lastMessages[1] = ''
       lastMessages[2] = ''
       lastStartError = undefined
+      ownVesselOff = false
     },
 
     statusMessage: function () {
       if (lastStartError !== undefined) return lastStartError
-      const own = `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
+      const own = ownVesselOff
+        ? 'Own vessel: not reported.'
+        : `Last sent messages: position ${lastMessages[0]} Static part 0: ${lastMessages[1]} Static part 1: ${lastMessages[2]}`
       const now = Date.now()
       let reported = 0
       for (const at of positionSentAt.values()) {
@@ -465,6 +484,12 @@ const createPlugin = function (app: ServerAPI) {
                 type: 'number',
                 title: 'Port',
                 default: 12345
+              },
+              ownvessel: {
+                type: 'boolean',
+                title:
+                  'Report my own vessel here (off for AISHub, which takes only what an AIS received)',
+                default: true
               }
             }
           }
@@ -918,6 +943,7 @@ function migrateLegacyKeys(
 interface Endpoint {
   ipaddress: string
   port: number
+  ownvessel: boolean
 }
 
 interface StaticInfo {
