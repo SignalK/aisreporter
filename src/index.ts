@@ -488,7 +488,7 @@ const createPlugin = function (app: ServerAPI) {
               ownvessel: {
                 type: 'boolean',
                 title:
-                  'Report my own vessel here (off for AISHub and Open Waters AIS, which take only what an AIS received)',
+                  'Report my own vessel here (off for AISHub, which takes only what an AIS received)',
                 default: true
               }
             }

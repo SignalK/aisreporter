@@ -111,8 +111,9 @@ the plugin can do anything useful. Request one from:
 registration: send to `udp.ais.openwaters.io`, port `10110`.
 
 The plugin generates the own vessel's reports itself, from Signal K data.
-AISHub and Open Waters AIS take only reports that an AIS receiver heard
-over the air, so switch _Report my own vessel here_ off for them.
+AISHub takes only reports that an AIS receiver heard over the air, so
+switch _Report my own vessel here_ off for it. Open Waters AIS welcomes
+the own vessel, too, but no reports relayed from other feeds.
 
 Other receivers that accept plain UDP AIS frames (e.g. a local
 OpenCPN) also work.
