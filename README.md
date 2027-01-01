@@ -106,6 +106,7 @@ the plugin can do anything useful. Request one from:
 
 - [MarineTraffic — My Stations](https://www.marinetraffic.com/en/users/my_account/stations/index)
 - [AISHub — Join Us](https://www.aishub.net/join-us)
+- [AIS Trail — Add a station](https://app.aistrail.com/stations/new)
 
 [Open Waters AIS](https://openwaters.io/ais/contribute/) needs no
 registration: send to `udp.ais.openwaters.io`, port `10110`.
